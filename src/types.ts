@@ -155,7 +155,7 @@ export interface GraphColors {
   text?: string;
   /** The halo behind captions, and the ring that separates overlapping nodes. */
   surface?: string;
-  /** Edge strokes. */
+  /** Edge strokes. Unset, each edge takes its source node's color, faint (fainter in dense graphs). */
   edge?: string;
   /** Edges of the hovered or selected node. */
   edgeHighlight?: string;

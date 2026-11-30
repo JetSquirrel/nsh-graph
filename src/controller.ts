@@ -87,8 +87,12 @@ export class GraphController {
 
   private run(fn: (engine: GraphEngine) => void) {
     if (!this.engine) return;
-    fn(this.engine);
-    this.wake();
+    // While a large graph loads (GraphEngine.setDataAsync), the call waits until it is shown.
+    const engine = this.engine;
+    engine.whenLoaded(() => {
+      fn(engine);
+      this.wake();
+    });
   }
 
   // ---- Viewport

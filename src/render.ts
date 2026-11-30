@@ -51,6 +51,19 @@ export interface RenderTheme {
   palette: readonly string[];
   other: string;
   fontFamily: string;
+  /**
+   * Edges take their source node's color, faint (fainter the more edges there are), instead of `edge`.
+   * Highlighted and custom-colored edges keep their own.
+   */
+  edgeTint?: boolean;
+}
+
+/** Past this many node colors, edges are not tinted: one batch per color would cost more than it shows. */
+const MAX_TINTS = 16;
+
+/** The opacity of tinted edges: about 0.5 with few edges, down to 0.14 in a dense graph. */
+export function tintAlpha(edgeCount: number): number {
+  return Math.min(0.5, Math.max(0.14, 0.5 * Math.sqrt(800 / Math.max(800, edgeCount))));
 }
 
 const DIM = 0.18;
@@ -275,6 +288,11 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   const customs = engine.customEdges;
   let traced: string[] | null = null;
   const batches: number[][] = [[], [], []];
+  const tint = theme.edgeTint === true && distinct.length <= MAX_TINTS;
+  // With `tint`, pass 1 is drawn one batch per source color: tinted[r] (or tintedPaths[r], from the painter).
+  const tinted: number[][] = tint ? Array.from({ length: distinct.length }, () => []) : [];
+  let tintedPaths: (string[] | null)[] = [];
+  const tintColor = (r: number) => withAlpha(distinct[r], tintAlpha(edges.length));
   if (native) {
     // The Rust painter traces each pass's default-look edges into two SVG paths (lines, arrow heads).
     engine.paintPositions(native.painter);
@@ -283,12 +301,27 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       sent = states.slice();
       for (const i of customs) sent[i] = 255;
     }
-    traced = native.painter.traceEdges(sent, [vx0, vy0, vx1, vy1, arrows ? 1 : 0, arrowLen(Math.max(1.5, 0.75 * px)), decimals]);
+    const view = [vx0, vy0, vx1, vy1, arrows ? 1 : 0, arrowLen(Math.max(1.5, 0.75 * px)), decimals];
+    if (tint) {
+      // The painter traces passes 0 and 2 as usual, and pass 1 once per color, from its own copy of the states.
+      const perColor = distinct.map(() => new Uint8Array(edges.length).fill(255));
+      const rest = sent === states ? states.slice() : sent;
+      for (let i = 0; i < edges.length; i++) {
+        if (rest[i] !== 1) continue;
+        perColor[rank[edges[i].source]][i] = 1;
+        rest[i] = 255;
+      }
+      sent = rest;
+      tintedPaths = perColor.map((p) => native.painter.traceEdges(p, view));
+    }
+    traced = native.painter.traceEdges(sent, view);
   } else {
     const isCustom = new Uint8Array(edges.length);
     for (const i of customs) isCustom[i] = 1;
     for (let i = 0; i < edges.length; i++) {
-      if (isCustom[i] === 0 && edgeVisible(i)) batches[states[i]].push(i);
+      if (isCustom[i] !== 0 || !edgeVisible(i)) continue;
+      if (tint && states[i] === 1) tinted[rank[edges[i].source]].push(i);
+      else batches[states[i]].push(i);
     }
   }
   for (const pass of [0, 1, 2] as const) {
@@ -308,6 +341,36 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
         traceHead(i, len);
         cx.fillStyle = cx.strokeStyle;
         cx.fill();
+      }
+    }
+    if (pass === 1 && tint) {
+      cx.lineWidth = Math.max(1.5, 0.75 * px);
+      for (let r = 0; r < distinct.length; r++) {
+        const color = tintColor(r);
+        const paths = tintedPaths[r];
+        if (native && paths) {
+          if (paths[2]) {
+            cx.strokeStyle = color;
+            cx.stroke(native.path(paths[2]));
+          }
+          if (arrows && paths[3]) {
+            cx.fillStyle = color;
+            cx.fill(native.path(paths[3]));
+          }
+          continue;
+        }
+        const batch = tinted[r];
+        if (!batch || batch.length === 0) continue;
+        cx.beginPath();
+        for (const i of batch) traceLine(i, batchBack);
+        cx.strokeStyle = color;
+        cx.stroke();
+        if (arrows) {
+          cx.beginPath();
+          for (const i of batch) traceHead(i, batchArrow);
+          cx.fillStyle = color;
+          cx.fill();
+        }
       }
     }
     if (traced && native) {
@@ -466,7 +529,13 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   // every node with a comparator took longer than the rest of the frame.
   const byPriority = new Map<number, number[]>();
   const emphasizedAny = selNode >= 0 || hoverNode >= 0 || focus !== null;
-  const anyCaption = options.labelMode !== "never" && (!auto || emphasizedAny || maxR * k >= 9);
+  // Hubs (`engine.hubDegree`): in "auto", the busiest nodes are captioned even when small on screen, beside the
+  // node, in bigger type the busier they are, so a graph seen whole still says what it is. Captions that would
+  // collide with another are left out, as always.
+  const hubCut = engine.hubDegree;
+  const hasHubs = auto && hubCut !== Infinity;
+  const hub = (i: number) => hasHubs && focus === null && nodes[i].superOf === null && nodes[i].degree >= hubCut;
+  const anyCaption = options.labelMode !== "never" && (!auto || emphasizedAny || maxR * k >= 9 || hasHubs);
   // Edge bundles are captioned with their count even without edgeLabels.
   const edgeText = options.edgeLabels || engine.bundleCount > 0;
   if (anyCaption || edgeText) {
@@ -475,7 +544,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       onScreen.push(i);
       if (!anyCaption) continue;
       const strong = emphasized(i);
-      if (auto && (focus !== null ? !strong : nodes[i].r * k < 9 && !strong)) continue;
+      if (auto && (focus !== null ? !strong : nodes[i].r * k < 9 && !strong && !hub(i))) continue;
       const priority = (strong ? 1e6 : 0) + nodes[i].r;
       const group = byPriority.get(priority);
       if (group) group.push(i);
@@ -493,7 +562,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       const r = nodes[i].r * k * 0.85;
       const x = nodes[i].x * k + tx;
       const y = nodes[i].y * k + ty;
-      occupied.add({ x0: x - r, y0: y - r, x1: x + r, y1: y + r, owner: i });
+      occupied.add({ x0: x - r, y0: y - r, x1: x + r, y1: y + r, owner: i, node: true });
     }
   }
 
@@ -518,9 +587,25 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       const sr = n.r * k;
       const strong = emphasized(i);
       if (auto && focus !== null && !strong) continue;
-      if (auto && sr < 9 && !strong) continue;
+      if (auto && sr < 9 && !strong && !hub(i)) continue;
       const caption = truncate(n.node.caption ?? n.id);
       const p = { x: n.x * k + tx, y: n.y * k + ty };
+      if (auto && sr < 9 && !strong) {
+        // A hub seen from afar: beside it, 11 to 18 points by how busy it is.
+        const t = Math.sqrt(Math.max(0, n.degree - hubCut) / Math.max(1, engine.maxDegree - hubCut));
+        const size = 11 + 7 * t;
+        const font = `${size >= 14 ? "600 " : ""}${size.toFixed(1)}px ${theme.fontFamily}`;
+        cx.font = font;
+        const w = measure(cx, font, caption);
+        const x = p.x + sr + 3;
+        const rect = { x0: x - 1, y0: p.y - size * 0.6, x1: x + w + 2, y1: p.y + size * 0.6, owner: i };
+        if (occupied.hits(rect, true)) continue; // over small nodes is fine (the halo keeps it legible)
+        occupied.add(rect);
+        cx.textAlign = "left";
+        cx.textBaseline = "middle";
+        haloText(cx, caption, x, p.y, theme.text, theme.surface);
+        continue;
+      }
       // Inside the node when it is big enough to hold the caption, under it otherwise.
       if (sr >= 16 && n.superOf === null) {
         const size = Math.max(10, Math.min(14, sr * 0.36));
@@ -616,6 +701,8 @@ interface Rect {
   y1: number;
   /** The node the rect belongs to: a caption does not collide with its own node. */
   owner: number;
+  /** A node rather than a label. */
+  node?: boolean;
 }
 
 /** Rectangles bucketed by cell, for quick overlap tests. */
@@ -639,7 +726,8 @@ class RectGrid {
     }
   }
 
-  hits(r: Rect): boolean {
+  /** Whether `r` overlaps another rect (`labelsOnly`: another label, not a node). */
+  hits(r: Rect, labelsOnly = false): boolean {
     const s = this.size;
     const cx1 = Math.floor(r.x1 / s);
     const cy0 = Math.floor(r.y0 / s);
@@ -648,7 +736,7 @@ class RectGrid {
       for (let cy = cy0; cy <= cy1; cy++) {
         const cell = this.cells.get(((cx & 0xffff) << 16) | (cy & 0xffff));
         if (!cell) continue;
-        for (const o of cell) if (o.owner !== r.owner && o.x0 < r.x1 && o.x1 > r.x0 && o.y0 < r.y1 && o.y1 > r.y0) return true;
+        for (const o of cell) if (o.owner !== r.owner && !(labelsOnly && o.node) && o.x0 < r.x1 && o.x1 > r.x0 && o.y0 < r.y1 && o.y1 > r.y0) return true;
       }
     }
     return false;
