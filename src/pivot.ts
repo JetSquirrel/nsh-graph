@@ -31,7 +31,7 @@ export function* pivotLayout(
 
   // Pivots, picked max-min: each next one is the node farthest from those picked so far. The first is the
   // busiest node. Fewer pivots on big graphs: the products below grow with their square.
-  const k = Math.min(n, n > 10_000 ? 16 : n > 2000 ? 24 : 40);
+  const k = Math.min(n, n > 10_000 ? 16 : n > 1000 ? 24 : 32);
   const dist = new Float64Array(k * n); // dist[p * n + i]: from pivot p to node i
   const nearest = new Float64Array(n).fill(Infinity);
   const queue = new Int32Array(n);

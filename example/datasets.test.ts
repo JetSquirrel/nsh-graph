@@ -99,6 +99,7 @@ describe("performance (QuickJS)", () => {
       let t0 = Date.now();
       engine.setData(ds.data());
       const load = Date.now() - t0;
+      await new Promise((r) => setTimeout(r, 0)); // the load and the ticks in separate calls: NSH stops one past 2 s
       t0 = Date.now();
       for (let i = 0; i < 10; i++) engine.sim.tick();
       const tick = (Date.now() - t0) / 10;

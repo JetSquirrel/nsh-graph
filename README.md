@@ -32,7 +32,8 @@ model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, cont
   directly, and a small client queries Neptune over HTTPS with IAM (SigV4) signing. Past 20,000 nodes + edges, the
   view loads data a slice at a time (`GraphEngine.setDataAsync`), so the app keeps answering and graphs too large
   to load in one 2 s call still load: up to about 145,000 nodes + links with the Rust backend.
-- **Export**: `controller.toImage()` renders the whole graph to a PNG through `OffscreenCanvas`.
+- **Export**: `controller.toImage()` renders the whole graph to a PNG through `OffscreenCanvas`. It waits for a
+  graph still loading, and draws a graph too big for `maxSize` (default 8,192 px a side) smaller instead of failing.
 
 ## Install
 
@@ -234,9 +235,10 @@ function Routes() {
 
 ### Without the view
 
-`GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout`, `renderGraph`,
-`fromOpenCypher` and `fromGremlin` are plain TypeScript with no NSH imports. Use them to lay out graphs headless,
-to draw into any Canvas 2D context, or to read Neptune results anywhere.
+`GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout`, `pivotLayout` (a starting
+layout from graph distances), `renderGraph`, `fromOpenCypher` and `fromGremlin` are plain TypeScript with no NSH
+imports. Use them to lay out graphs headless, to draw into any Canvas 2D context, or to read Neptune results
+anywhere.
 
 ## How it works
 

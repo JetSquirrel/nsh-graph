@@ -231,17 +231,26 @@ export function gridLayout(nodes: LayoutNode[]): Positions {
   return result;
 }
 
+/**
+ * The nodes by group, then category (both in natural order), then busiest first. The groups and categories are
+ * ranked once, so the sort compares numbers: comparing their names node against node took seconds on QuickJS
+ * for a few thousand nodes (`naturalCompare` runs regular expressions), more than NSH allows one call.
+ */
 function sortedIndices(nodes: LayoutNode[]): number[] {
-  return nodes
-    .map((_, i) => i)
-    .sort((a, b) => {
-      const A = nodes[a];
-      const B = nodes[b];
-      return (
-        naturalCompare(A.group ?? "", B.group ?? "") ||
-        naturalCompare(A.category, B.category) ||
-        B.degree - A.degree ||
-        a - b
-      );
-    });
+  const rankOf = (values: Iterable<string>) => {
+    const sorted = [...new Set(values)].sort(naturalCompare);
+    return new Map(sorted.map((v, i) => [v, i]));
+  };
+  const groups = rankOf(nodes.map((n) => n.group ?? ""));
+  const categories = rankOf(nodes.map((n) => n.category));
+  const n = nodes.length;
+  const g = new Float64Array(n);
+  const c = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    g[i] = groups.get(nodes[i].group ?? "")!;
+    c[i] = categories.get(nodes[i].category)!;
+  }
+  const order = new Array<number>(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  return order.sort((a, b) => g[a] - g[b] || c[a] - c[b] || nodes[b].degree - nodes[a].degree || a - b);
 }

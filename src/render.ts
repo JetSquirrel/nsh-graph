@@ -153,7 +153,8 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   if (selectedId?.kind === "group" && selNode >= 0) selNodes.add(selNode);
   const hoverNode = engine.hovered?.kind === "node" ? engine.hovered.index : -1;
   const hoverEdge = engine.hovered?.kind === "edge" ? engine.hovered.index : -1;
-  const selEdge = selectedId?.kind === "edge" ? edges.findIndex((e) => e.id === selectedId.id) : -1;
+  // The selected edge or bundle (a map lookup: this runs every frame).
+  const selEdge = engine.selectedEdgeIndex();
 
   // The part of the graph on screen, with room for the biggest node and loops.
   let maxR = 0;
@@ -305,8 +306,18 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       for (const i of customs) sent[i] = 255;
     }
     const view = [vx0, vy0, vx1, vy1, arrows ? 1 : 0, arrowLen(Math.max(1.5, 0.75 * px)), decimals];
-    if (tint) {
-      // The painter traces passes 0 and 2 as usual, and pass 1 once per color, from its own copy of the states.
+    if (tint && native.painter.traceEdgeBatches) {
+      // One pass over the edges in Rust: batch 0 dimmed, 1 highlighted, 2 + r the normal edges of color r.
+      const keys = new Uint8Array(edges.length);
+      for (let i = 0; i < edges.length; i++) {
+        const st = sent[i];
+        keys[i] = st === 255 ? 255 : st === 0 ? 0 : st === 2 ? 1 : 2 + rank[edges[i].source];
+      }
+      const out = native.painter.traceEdgeBatches(keys, 2 + distinct.length, view);
+      traced = [out[0], out[1], "", "", out[2], out[3]];
+      tintedPaths = distinct.map((_, r) => ["", "", out[4 + 2 * r], out[5 + 2 * r]]);
+    } else if (tint) {
+      // An older painter: passes 0 and 2 as usual, and pass 1 once per color.
       const perColor = distinct.map(() => new Uint8Array(edges.length).fill(255));
       const rest = sent === states ? states.slice() : sent;
       for (let i = 0; i < edges.length; i++) {
@@ -316,8 +327,10 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       }
       sent = rest;
       tintedPaths = perColor.map((p) => native.painter.traceEdges(p, view));
+      traced = native.painter.traceEdges(sent, view);
+    } else {
+      traced = native.painter.traceEdges(sent, view);
     }
-    traced = native.painter.traceEdges(sent, view);
   } else {
     const isCustom = new Uint8Array(edges.length);
     for (const i of customs) isCustom[i] = 1;

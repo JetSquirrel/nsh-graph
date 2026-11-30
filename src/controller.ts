@@ -6,7 +6,7 @@
 import { signal, OffscreenCanvas, Path2D, type Accessor } from "nsh";
 import type { GraphEngine } from "./engine";
 import { renderGraph, type RenderTheme } from "./render";
-import type { GraphGroup, GraphNode, ResolvedEdge, Selection } from "./types";
+import type { GraphBounds, GraphGroup, GraphNode, ResolvedEdge, Selection } from "./types";
 
 export interface LegendEntry {
   /** The category (or group) name; "" for nodes without one. */
@@ -24,6 +24,11 @@ export interface ToImageOptions {
   background?: string;
   /** Image type. Default "image/png". */
   type?: string;
+  /**
+   * The longest side the image may have, in pixels (after `scale`). A graph too big for it is drawn smaller,
+   * rather than asking for a canvas the device cannot hold. Default 8192.
+   */
+  maxSize?: number;
 }
 
 export class GraphController {
@@ -284,27 +289,23 @@ export class GraphController {
    * `URL.createObjectURL(blob)` shows it in an `<Image>`, `Clipboard.writeImage` or `Share` take it.
    */
   async toImage(options: ToImageOptions = {}): Promise<Blob> {
+    const first = this.engine;
+    if (!first) throw new Error("GraphController.toImage: no GraphView is attached");
+    // A large graph still loading: draw it once it is shown, not the one it replaces.
+    await new Promise<void>((resolve) => first.whenLoaded(resolve));
     const engine = this.engine;
     const theme = this.theme();
     if (!engine || !theme) throw new Error("GraphController.toImage: no GraphView is attached");
-    const padding = options.padding ?? 40;
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const n of engine.nodes) {
-      x0 = Math.min(x0, n.x - n.r);
-      y0 = Math.min(y0, n.y - n.r - 4);
-      x1 = Math.max(x1, n.x + n.r);
-      y1 = Math.max(y1, n.y + n.r + 20); // room for captions under nodes
-    }
-    if (!Number.isFinite(x0)) x0 = y0 = x1 = y1 = 0;
-    const width = Math.ceil(x1 - x0 + padding * 2);
-    const height = Math.ceil(y1 - y0 + padding * 2);
+    const scale = options.scale ?? 2;
+    const { k, tx, ty, width, height } = imageFrame(engine.graphBounds(), options);
     const canvas = new OffscreenCanvas(width, height);
     const cx = canvas.getContext("2d");
-    // Draw at zoom 1 with a viewport over the whole graph, then put the view's own back.
+    // Draw with a viewport over the whole graph, then put the view's own back. This all happens in one call,
+    // so no frame sees the borrowed viewport.
     const saved = { k: engine.k, tx: engine.tx, ty: engine.ty, w: engine.width, h: engine.height, hovered: engine.hovered };
-    engine.k = 1;
-    engine.tx = padding - x0;
-    engine.ty = padding - y0;
+    engine.k = k;
+    engine.tx = tx;
+    engine.ty = ty;
     engine.width = width;
     engine.height = height;
     engine.hovered = null;
@@ -317,9 +318,36 @@ export class GraphController {
       engine.width = saved.w;
       engine.height = saved.h;
       engine.hovered = saved.hovered;
+      engine.dirty = true;
     }
-    return canvas.convertToBlob({ type: options.type ?? "image/png", scale: options.scale ?? 2 });
+    return canvas.convertToBlob({ type: options.type ?? "image/png", scale });
   }
+
+}
+
+/**
+ * Where `toImage` draws a graph with these node bounds (null: no nodes): the zoom, the offset and the canvas
+ * size in points. Zoom 1, with room for captions under the nodes and `padding` around, unless the image would
+ * pass `maxSize` pixels on a side at `scale`: then the graph is drawn as large as fits.
+ */
+export function imageFrame(bounds: GraphBounds | null, options: ToImageOptions = {}) {
+  const padding = Math.max(0, options.padding ?? 40);
+  const scale = Math.max(options.scale ?? 2, 1e-6);
+  const maxSize = options.maxSize ?? 8192;
+  const b = bounds ?? { x0: 0, y0: 0, x1: 0, y1: 0 };
+  const x0 = b.x0;
+  const y0 = b.y0 - 4;
+  const gw = b.x1 - x0;
+  const gh = b.y1 + 20 - y0;
+  const room = Math.max(1, maxSize / scale - padding * 2);
+  const k = Math.min(1, room / Math.max(gw, 1e-6), room / Math.max(gh, 1e-6));
+  return {
+    k,
+    tx: padding - x0 * k,
+    ty: padding - y0 * k,
+    width: Math.max(1, Math.ceil(gw * k + padding * 2)),
+    height: Math.max(1, Math.ceil(gh * k + padding * 2)),
+  };
 }
 
 /** Makes a controller to pass to `<GraphView controller={…}>`. */

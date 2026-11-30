@@ -28,7 +28,7 @@ import {
   type WheelEvent,
 } from "nsh";
 import type { GraphController } from "./controller";
-import { GraphEngine } from "./engine";
+import { GraphEngine, type EngineOptions } from "./engine";
 import { OTHER, PALETTE_DARK, PALETTE_LIGHT, withAlpha } from "./palette";
 import { renderGraph, type RenderTheme } from "./render";
 import { GraphTooltip } from "./GraphTooltip";
@@ -37,7 +37,7 @@ import type {
   ColorBy,
   ForceConfig,
   GraphColors,
-  GraphData,
+  GraphDataInput,
   GraphGroup,
   GraphNode,
   HierarchicalConfig,
@@ -50,7 +50,7 @@ import type {
 
 export interface GraphViewProps<N = unknown, E = unknown> {
   /** What to show. Changes are merged by id: nodes keep their positions, pins and selection. */
-  data: GraphData<N, E>;
+  data: GraphDataInput<N, E>;
   /** An imperative handle: fit, zoom, select, pin, export (`createGraphController()`). */
   controller?: GraphController;
 
@@ -153,6 +153,11 @@ type Gesture = {
   last: Point;
   startTime: number;
   node: number;
+  /**
+   * The pressed node's id: its index can change before the drag starts (a load committing, a group
+   * collapsing), so the drag looks it up again.
+   */
+  nodeId: string | null;
   moved: boolean;
   pinchDistance: number;
   pinchCenter: Point;
@@ -198,8 +203,10 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     };
   });
 
+  // False once the view unmounts: nothing may wake the frame loop after that (a load finishing, say).
+  let alive = true;
   const wake = () => {
-    if (raf === undefined) raf = requestAnimationFrame(loop);
+    if (alive && raf === undefined) raf = requestAnimationFrame(loop);
   };
 
   const report = () => {
@@ -214,7 +221,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
 
   const loop = (time: number) => {
     raf = undefined;
-    if (engine.loading) return; // the load wakes the loop when it is done
     const more = engine.step(time);
     if (engine.consumeDirty()) frame.update((n) => n + 1);
     report();
@@ -246,8 +252,9 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
 
   // ---- Props into the engine
 
+  let lastColorBy: ColorBy | null = null;
   effect(() => {
-    engine.setOptions({
+    const options: Partial<EngineOptions> = {
       layout: props.layout ?? "force",
       force: props.force ?? {},
       hierarchical: props.hierarchical ?? {},
@@ -261,10 +268,21 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       minZoom: props.minZoom ?? 0.05,
       maxZoom: props.maxZoom ?? 6,
       reduceMotion: reduceMotion(),
-    });
+    };
     untracked(() => {
-      dataVersion.update((n) => n + 1);
-      invalidate();
+      // While a large graph loads, the options wait for it: applying them now would finish the load in one
+      // call (`setOptions` does), which on a big graph runs past the 2 s NSH allows. The graph on screen
+      // keeps the options it has until then.
+      engine.whenLoaded(() => {
+        if (!alive) return;
+        engine.setOptions(options);
+        // The legend and the groups depend on colorBy, not on the other options.
+        if (options.colorBy !== lastColorBy) {
+          lastColorBy = options.colorBy!;
+          dataVersion.update((n) => n + 1);
+        }
+        invalidate();
+      });
     });
   });
 
@@ -272,15 +290,16 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     const data = props.data;
     untracked(() => {
       const shown = () => {
+        if (!alive) return;
         tipTarget.set(null); // a data change lets go of the hover
         dataVersion.update((n) => n + 1);
         invalidate();
       };
-      const d = data as GraphData;
+      const d = data;
       if (d.nodes.length + d.edges.length > CHUNKED_LOAD) {
         tipTarget.set(null);
         engine.setDataAsync(d).then(shown, (err) => console.error("nsh-graph: loading the data failed", err));
-        invalidate(); // draws "Loading…" meanwhile
+        invalidate(); // the graph shown stays live meanwhile ("Loading…" when there is none yet)
       } else {
         engine.setData(d);
         shown();
@@ -307,6 +326,8 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   });
 
   cleanup(() => {
+    alive = false;
+    engine.cancelLoad();
     if (raf !== undefined) cancelAnimationFrame(raf);
     raf = undefined;
     engine.onEvent = null;
@@ -333,7 +354,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onGrant = (e: GestureResponderEvent) => {
-    if (engine.loading) return; // half updated: see setDataAsync
     const origin = { x: e.pageX - e.locationX, y: e.pageY - e.locationY };
     const p = { x: e.locationX, y: e.locationY };
     const hit = engine.hitIndex(p.x, p.y, hitSlop);
@@ -347,6 +367,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       last: p,
       startTime: Date.now(),
       node: hit?.kind === "node" ? hit.index : -1,
+      nodeId: hit?.kind === "node" ? engine.nodes[hit.index].id : null,
       moved: false,
       pinchDistance: 0,
       pinchCenter: p,
@@ -358,7 +379,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
 
   const onMove = (e: GestureResponderEvent) => {
     const g = gesture;
-    if (!g || engine.loading) return;
+    if (!g) return;
     if (e.touches.length >= 2) {
       if (g.mode !== "pinch") startPinch(g, e);
       const pa = local(g, e.touches[0]);
@@ -377,9 +398,15 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) > TAP_SLOP) {
       g.moved = true;
       if (g.mode === "pending-drag") {
-        g.mode = "drag";
-        engine.dragStart(g.node);
-        engine.hoverAt(null);
+        const index = g.nodeId === null ? -1 : engine.drawnIndex(g.nodeId);
+        if (index >= 0) {
+          g.mode = "drag";
+          g.node = index;
+          engine.dragStart(index);
+          engine.hoverAt(null);
+        } else {
+          g.mode = "pan"; // the node went away under the finger
+        }
       } else if (g.mode === "pending-pan") {
         g.mode = "pan";
       } else if (g.mode === "pending-box") {
@@ -408,7 +435,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   const onRelease = (e: GestureResponderEvent) => {
     const g = gesture;
     gesture = null;
-    if (!g || engine.loading) return;
+    if (!g) return;
     if (g.mode === "drag") {
       engine.dragEnd();
       invalidate();
@@ -425,10 +452,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onTerminate = () => {
-    if (engine.loading) {
-      gesture = null;
-      return;
-    }
     if (gesture?.mode === "drag") engine.dragEnd();
     if (gesture?.mode === "box") engine.marqueeEnd();
     gesture = null;
@@ -461,7 +484,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onWheel = (e: WheelEvent) => {
-    if (engine.loading) return; // half updated: see setDataAsync
     const m = e.modifiers;
     engine.holdLayout();
     if (e.deltaMode === "lines") {
@@ -479,7 +501,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onPinch = (e: PinchEvent) => {
-    if (engine.loading) return; // half updated: see setDataAsync
     engine.holdLayout();
     engine.zoomAt(1 + e.delta, e.position.x, e.position.y);
     if (!gesture) hoverAt(e.position);
@@ -503,7 +524,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onMouseMove = (e: MouseEvent) => {
-    if (engine.loading) return; // half updated: see setDataAsync
     if (gesture || e.pressedButton !== null) return;
     if (hoverAt(e.position)) invalidate();
   };
@@ -514,7 +534,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onContextMenu = (e: ContextMenuEvent) => {
-    if (engine.loading) return; // half updated: see setDataAsync
     tipPlace.set(null); // the menu takes over
     const target = engine.hitTest(e.position.x, e.position.y, 2);
     // A menu over one of several selected nodes acts on them all, so keep them selected.
@@ -551,7 +570,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onKeyDown = (e: KeyEvent) => {
-    if (engine.loading) return; // half updated: see setDataAsync
     const shift = !!e.modifiers?.shift;
     if ((e.key === "a" || e.key === "A") && (e.modifiers?.platform || e.modifiers?.control)) {
       if (multi()) engine.selectNodes(engine.nodeIds());
@@ -676,7 +694,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
         draw={(cx, size) => {
           frame();
           const t = theme();
-          if (engine.loading) {
+          if (engine.loading && engine.nodes.length === 0) {
             cx.fillStyle = t.text;
             cx.font = `13px ${t.fontFamily}`;
             cx.textAlign = "center";
