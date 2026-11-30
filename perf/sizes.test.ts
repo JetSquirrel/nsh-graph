@@ -5,7 +5,9 @@
  *
  * In a browser a page freezes when the tab stops answering for 10 s. NSH is stricter: it stops any single call
  * into JS that runs past 2 s. So a size is "ok" here when every call the view makes stays under that: loading
- * the data, one layout step, and one frame drawn at fit zoom into a 1280 × 800 canvas.
+ * the data (as GraphView loads large graphs, a slice at a time with `setDataAsync`: "load" is the longest the
+ * app went without a turn of the event loop), one layout step, and one frame drawn at fit zoom into a
+ * 1280 × 800 canvas.
  *
  *   nsh test perf/sizes.test.ts
  */
@@ -50,21 +52,29 @@ function ms(f: () => void) {
   return Date.now() - t0;
 }
 
-type Row = { rust: boolean; side: number; size: number; load: number; tick: number; draw: number };
+type Row = { rust: boolean; side: number; size: number; load: number; loadTotal: number; tick: number; draw: number };
 
 /** The slowest single call at this size; stops early (returns what it has) once one is past the limit. */
 async function measure(side: number, rust: boolean): Promise<Row> {
   const data = grid(side);
-  const row: Row = { rust, side, size: data.nodes.length + data.edges.length, load: 0, tick: 0, draw: 0 };
+  const row: Row = { rust, side, size: data.nodes.length + data.edges.length, load: 0, loadTotal: 0, tick: 0, draw: 0 };
   await turn();
   setNativeBackend(rust ? (native as unknown as NativeBackend) : null);
-  let engine!: GraphEngine;
-  row.load = ms(() => {
-    engine = new GraphEngine({ layout: "force", reduceMotion: true });
-    engine.setSize(W, H);
-    engine.setData(data);
-  });
+  const engine = new GraphEngine({ layout: "force", reduceMotion: true });
   setNativeBackend(null);
+  engine.setSize(W, H);
+  // The longest gap between turns of the event loop while it loads.
+  let last = Date.now();
+  const t0 = last;
+  const watch = setInterval(() => {
+    const t = Date.now();
+    row.load = Math.max(row.load, t - last);
+    last = t;
+  }, 0);
+  await engine.setDataAsync(data);
+  clearInterval(watch);
+  row.load = Math.max(row.load, Date.now() - last);
+  row.loadTotal = Date.now() - t0;
   if (row.load > LIMIT_MS) return row;
   await turn();
   // The first steps are the hottest; take the worst of five.
@@ -85,7 +95,7 @@ async function measure(side: number, rust: boolean): Promise<Row> {
 
 const worst = (r: Row) => Math.max(r.load, r.tick, r.draw);
 const fmt = (r: Row) =>
-  `${r.rust ? "Rust" : "TS  "} ${`${r.side}×${r.side}`.padStart(7)} ${String(r.size).padStart(7)}   load ${String(r.load).padStart(5)}   tick ${String(r.tick).padStart(5)}   draw ${String(r.draw).padStart(5)} ms`;
+  `${r.rust ? "Rust" : "TS  "} ${`${r.side}×${r.side}`.padStart(7)} ${String(r.size).padStart(7)}   load ${String(r.load).padStart(4)} (total ${String(r.loadTotal).padStart(5)})   tick ${String(r.tick).padStart(5)}   draw ${String(r.draw).padStart(5)} ms`;
 
 // One test per size, smallest first, so each row is printed as soon as it is measured: when a call runs past
 // the limit NSH stops the script, and that size's test fails with "a call into JS exceeded its budget".

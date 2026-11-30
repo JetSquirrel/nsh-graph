@@ -48,17 +48,23 @@ export class SlotAssigner {
 
   /** Declares the keys now shown, biggest first, and gives slots to those without one. */
   prepare(keysBySize: string[]) {
-    this.version++;
+    const prevShown = new Set(this.present);
     this.present = keysBySize;
     const shown = new Set(keysBySize);
+    // Evict absent overflow (-1) keys so the map stays bounded.
+    for (const [k, s] of this.slots) {
+      if (s < 0 && !shown.has(k)) this.slots.delete(k);
+    }
     const taken = new Set<number>();
     for (const k of keysBySize) {
       const s = this.slots.get(k);
       if (s !== undefined && s >= 0) taken.add(s);
     }
+    let changed = false;
     for (const k of keysBySize) {
       const s = this.slots.get(k);
-      if (s !== undefined && s >= 0) continue;
+      // Keep existing palette slots, and keep already-shown overflow (-1) keys in OTHER so filtering never repaints them.
+      if (s !== undefined && (s >= 0 || prevShown.has(k))) continue;
       let free = -1;
       for (let i = 0; i < this.capacity; i++) {
         if (!taken.has(i)) {
@@ -71,8 +77,12 @@ export class SlotAssigner {
         for (const [other, slot] of this.slots) if (slot === free && !shown.has(other)) this.slots.delete(other);
         taken.add(free);
       }
-      this.slots.set(k, free);
+      if (s !== free) {
+        this.slots.set(k, free);
+        changed = true;
+      }
     }
+    if (changed) this.version++;
   }
 
   /** The slot of `key`, or -1 when the palette is used up. A key never prepared gets the next free slot. */
@@ -85,9 +95,12 @@ export class SlotAssigner {
 
   setCapacity(capacity: number) {
     if (capacity !== this.capacity) {
+      const keys = this.present;
       this.capacity = capacity;
       this.slots.clear();
-      this.prepare(this.present);
+      this.present = [];
+      this.version++;
+      this.prepare(keys);
     }
   }
 
@@ -127,14 +140,102 @@ export function parseHex(color: string): [number, number, number, number] | null
   return [n(0), n(2), n(4), h.length === 8 ? n(6) / 255 : 1];
 }
 
+function splitCssArgs(body: string): [string[], string | null] | null {
+  const trimmed = body.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes(",")) {
+    if (trimmed.includes("/")) return null;
+    const parts = trimmed.split(",").map((p) => p.trim());
+    if (parts.some((p) => p === "") || (parts.length !== 3 && parts.length !== 4)) return null;
+    return [parts.slice(0, 3), parts.length === 4 ? parts[3] : null];
+  }
+  const slash = trimmed.split("/");
+  if (slash.length > 2) return null;
+  const chans = slash[0].trim().split(/\s+/);
+  if (chans.length !== 3 || chans.some((p) => p === "")) return null;
+  if (slash.length === 2) {
+    const a = slash[1].trim();
+    if (!a || /\s/.test(a)) return null;
+    return [chans, a];
+  }
+  return [chans, null];
+}
+
+function parseNumberOrPercent(token: string, max: number): number | null {
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(%?)$/.exec(token);
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  if (!Number.isFinite(v)) return null;
+  const scaled = m[2] === "%" ? (v / 100) * max : v;
+  return Math.max(0, Math.min(max, scaled));
+}
+
+function parseHue(token: string): number | null {
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?$/i.exec(token);
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  if (!Number.isFinite(v)) return null;
+  const unit = (m[2] ?? "deg").toLowerCase();
+  const deg =
+    unit === "deg" ? v
+    : unit === "rad" ? (v * 180) / Math.PI
+    : unit === "grad" ? v * 0.9
+    : v * 360;
+  return ((deg % 360) + 360) % 360;
+}
+
+/** Parses `#hex`, `rgb()`, `rgba()`, `hsl()`, and `hsla()` (CSS Color 3 & 4); null for anything else. */
+export function parseColor(color: string): [number, number, number, number] | null {
+  const s = color.trim();
+  if (s.startsWith("#")) return parseHex(s);
+  const rgbMatch = /^rgba?\(\s*([^)]+)\s*\)$/i.exec(s);
+  if (rgbMatch) {
+    const parsed = splitCssArgs(rgbMatch[1]);
+    if (!parsed) return null;
+    const [chans, alphaStr] = parsed;
+    const r = parseNumberOrPercent(chans[0], 255);
+    const g = parseNumberOrPercent(chans[1], 255);
+    const b = parseNumberOrPercent(chans[2], 255);
+    const a = alphaStr === null ? 1 : parseNumberOrPercent(alphaStr, 1);
+    if (r === null || g === null || b === null || a === null) return null;
+    return [Math.round(r), Math.round(g), Math.round(b), a];
+  }
+  const hslMatch = /^hsla?\(\s*([^)]+)\s*\)$/i.exec(s);
+  if (hslMatch) {
+    const parsed = splitCssArgs(hslMatch[1]);
+    if (!parsed) return null;
+    const [chans, alphaStr] = parsed;
+    const h = parseHue(chans[0]);
+    const sat = parseNumberOrPercent(chans[1], 100);
+    const light = parseNumberOrPercent(chans[2], 100);
+    const a = alphaStr === null ? 1 : parseNumberOrPercent(alphaStr, 1);
+    if (h === null || sat === null || light === null || a === null) return null;
+    const sv = sat / 100;
+    const lv = light / 100;
+    const c = (1 - Math.abs(2 * lv - 1)) * sv;
+    const hp = h / 60;
+    const x = c * (1 - Math.abs((hp % 2) - 1));
+    let r1 = 0, g1 = 0, b1 = 0;
+    if (hp < 1) { r1 = c; g1 = x; }
+    else if (hp < 2) { r1 = x; g1 = c; }
+    else if (hp < 3) { g1 = c; b1 = x; }
+    else if (hp < 4) { g1 = x; b1 = c; }
+    else if (hp < 5) { r1 = x; b1 = c; }
+    else { r1 = c; b1 = x; }
+    const m = lv - c / 2;
+    return [Math.round((r1 + m) * 255), Math.round((g1 + m) * 255), Math.round((b1 + m) * 255), a];
+  }
+  return null;
+}
+
 function channel(c: number) {
   const s = c / 255;
   return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
 }
 
-/** WCAG relative luminance of a hex color; 0.5 when it cannot be parsed. */
+/** WCAG relative luminance of a CSS color (`#hex`, `rgb`/`rgba`, `hsl`/`hsla`); 0.5 when it cannot be parsed. */
 export function luminance(color: string): number {
-  const rgb = parseHex(color);
+  const rgb = parseColor(color);
   if (!rgb) return 0.5;
   return 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2]);
 }
@@ -152,9 +253,9 @@ export function inkOn(fill: string): string {
   return onWhite >= onBlack * 0.35 ? "#ffffff" : "#0b0b0b";
 }
 
-/** `color` at `alpha` (0..1), for hex colors; other colors are returned unchanged. */
+/** `color` at `alpha` (0..1), for `#hex`, `rgb`/`rgba`, and `hsl`/`hsla`; other colors are returned unchanged. */
 export function withAlpha(color: string, alpha: number): string {
-  const rgb = parseHex(color);
+  const rgb = parseColor(color);
   if (!rgb) return color;
   const a = Math.max(0, Math.min(1, rgb[3] * alpha));
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${a.toFixed(3)})`;

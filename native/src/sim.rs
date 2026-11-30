@@ -102,6 +102,8 @@ pub struct Simulation {
     random: Lcg,
     many_body: ManyBody,
     collider: Collider,
+    /// Indices of nodes whose pin (`fx` / `fy`) was repaired during the last `tick`.
+    moved_pins: Vec<usize>,
 }
 
 impl Default for Simulation {
@@ -125,47 +127,124 @@ impl Simulation {
             random: Lcg::new(7),
             many_body: ManyBody::default(),
             collider: Collider::default(),
+            moved_pins: Vec::new(),
         }
     }
 
+    /// Indices of nodes whose pin was repaired during the last `tick`.
+    pub fn moved_pins(&self) -> &[usize] {
+        &self.moved_pins
+    }
+
     /// Sets the links (node index pairs) and each node's group (-1 for none) for `n` nodes. Links to
-    /// nodes past `n` are left out.
+    /// nodes past `n` and group ids outside `0..n` are left out.
     pub fn set_graph(&mut self, n: usize, links: &[(u32, u32)], groups: &[i32]) {
-        self.links = links.iter().copied().filter(|&(s, t)| (s as usize) < n && (t as usize) < n).collect();
+        self.set_graph_iter(n, links.iter().copied(), groups.iter().copied());
+    }
+
+    /// Streaming version of `set_graph` (avoids intermediate `Vec`s at the FFI boundary).
+    pub fn set_graph_iter<L, G>(&mut self, n: usize, links: L, mut groups: G)
+    where
+        L: IntoIterator<Item = (u32, u32)>,
+        G: Iterator<Item = i32>,
+    {
+        self.links.clear();
+        self.links.extend(links.into_iter().filter(|&(s, t)| (s as usize) < n && (t as usize) < n));
         let mut count = vec![0u32; n];
         for &(s, t) in &self.links {
-            count[s as usize] += 1;
-            count[t as usize] += 1;
+            count[s as usize] = count[s as usize].saturating_add(1);
+            count[t as usize] = count[t as usize].saturating_add(1);
         }
-        self.link_strength = self
-            .links
-            .iter()
-            .map(|&(s, t)| 1. / (count[s as usize].min(count[t as usize]).max(1)) as f64)
-            .collect();
-        self.link_bias = self
-            .links
-            .iter()
-            .map(|&(s, t)| {
-                let (cs, ct) = (count[s as usize] as f64, count[t as usize] as f64);
-                cs / (cs + ct).max(1.)
-            })
-            .collect();
-        self.groups = (0..n).map(|i| groups.get(i).copied().unwrap_or(-1)).collect();
-        self.group_count = self.groups.iter().map(|&g| g + 1).max().unwrap_or(0).max(0) as usize;
-        self.group_sums = vec![(0., 0., 0); self.group_count];
+        self.link_strength.clear();
+        self.link_strength.reserve(self.links.len());
+        self.link_bias.clear();
+        self.link_bias.reserve(self.links.len());
+        for &(s, t) in &self.links {
+            let cs = count[s as usize];
+            let ct = count[t as usize];
+            self.link_strength.push(1. / cs.min(ct).max(1) as f64);
+            let (csf, ctf) = (cs as f64, ct as f64);
+            self.link_bias.push(csf / (csf + ctf).max(1.));
+        }
+        self.groups.clear();
+        self.groups.reserve(n);
+        let mut group_count = 0usize;
+        for _ in 0..n {
+            let g = groups.next().unwrap_or(-1);
+            if g >= 0 && (g as usize) < n {
+                self.groups.push(g);
+                group_count = group_count.max(g as usize + 1);
+            } else {
+                self.groups.push(-1);
+            }
+        }
+        self.group_count = group_count;
+        self.group_sums.clear();
+        self.group_sums.resize(self.group_count, (0., 0., 0));
     }
 
     pub fn running(&self) -> bool {
         self.alpha >= self.config.alpha_min || self.alpha_target > 0.
     }
 
+    fn record_moved_pin(&mut self, i: usize) {
+        if !self.moved_pins.contains(&i) {
+            self.moved_pins.push(i);
+        }
+    }
+
+    /// Repairs non-finite node state before forces run so one bad node cannot poison healthy nodes.
+    fn sanitize(&mut self, nodes: &mut Nodes) {
+        for i in 0..nodes.len() {
+            if !nodes.r[i].is_finite() || nodes.r[i] < 0. {
+                nodes.r[i] = 0.;
+            }
+            if !nodes.vx[i].is_finite() {
+                nodes.vx[i] = 0.;
+            }
+            if !nodes.vy[i].is_finite() {
+                nodes.vy[i] = 0.;
+            }
+            let fx_pinned = !nodes.fx[i].is_nan();
+            let fy_pinned = !nodes.fy[i].is_nan();
+            let pin_bad = (fx_pinned && !nodes.fx[i].is_finite()) || (fy_pinned && !nodes.fy[i].is_finite());
+            if !nodes.x[i].is_finite() || !nodes.y[i].is_finite() || pin_bad {
+                if !pin_bad {
+                    if !nodes.x[i].is_finite() && fx_pinned {
+                        nodes.x[i] = nodes.fx[i];
+                    }
+                    if !nodes.y[i].is_finite() && fy_pinned {
+                        nodes.y[i] = nodes.fy[i];
+                    }
+                }
+                if pin_bad || !nodes.x[i].is_finite() || !nodes.y[i].is_finite() {
+                    nodes.x[i] = (self.random.next() - 0.5) * 100.;
+                    nodes.y[i] = (self.random.next() - 0.5) * 100.;
+                    nodes.vx[i] = 0.;
+                    nodes.vy[i] = 0.;
+                    if fx_pinned || fy_pinned {
+                        if fx_pinned {
+                            nodes.fx[i] = nodes.x[i];
+                        }
+                        if fy_pinned {
+                            nodes.fy[i] = nodes.y[i];
+                        }
+                        self.record_moved_pin(i);
+                    }
+                }
+            }
+        }
+    }
+
     /// Advances `iterations` ticks.
     pub fn tick(&mut self, nodes: &mut Nodes, iterations: u32) {
+        self.moved_pins.clear();
         for _ in 0..iterations {
             self.alpha += (self.alpha_target - self.alpha) * self.config.alpha_decay;
             if nodes.is_empty() {
                 continue;
             }
+            self.sanitize(nodes);
             self.apply_links(nodes);
             let c = self.config;
             self.many_body
@@ -197,9 +276,14 @@ impl Simulation {
                     nodes.y[i] = (self.random.next() - 0.5) * 100.;
                     nodes.vx[i] = 0.;
                     nodes.vy[i] = 0.;
-                    if !nodes.fx[i].is_nan() {
-                        nodes.fx[i] = nodes.x[i];
-                        nodes.fy[i] = nodes.y[i];
+                    if !nodes.fx[i].is_nan() || !nodes.fy[i].is_nan() {
+                        if !nodes.fx[i].is_nan() {
+                            nodes.fx[i] = nodes.x[i];
+                        }
+                        if !nodes.fy[i].is_nan() {
+                            nodes.fy[i] = nodes.y[i];
+                        }
+                        self.record_moved_pin(i);
                     }
                 }
             }
@@ -209,9 +293,10 @@ impl Simulation {
     fn apply_links(&mut self, n: &mut Nodes) {
         let alpha = self.alpha;
         let base = self.config.link_distance;
+        let len = n.len();
         for (i, &(s, t)) in self.links.iter().enumerate() {
             let (s, t) = (s as usize, t as usize);
-            if s == t {
+            if s == t || s >= len || t >= len {
                 continue;
             }
             let mut x = n.x[t] + n.vx[t] - n.x[s] - n.vx[s];
@@ -575,9 +660,13 @@ impl Collider {
                     let mut j = self.table[hash(tcx, tcy, mask)];
                     while j >= 0 {
                         let ju = j as usize;
+                        // Buckets list points newest-first (strictly descending), so nothing <= i remains.
+                        if ju <= i {
+                            break;
+                        }
                         j = self.next[ju];
-                        // Only pairs once, and only true neighbors (hash buckets can mix cells).
-                        if ju <= i || self.cell_x[ju] != tcx || self.cell_y[ju] != tcy {
+                        // Only true neighbors (hash buckets can mix cells).
+                        if self.cell_x[ju] != tcx || self.cell_y[ju] != tcy {
                             continue;
                         }
                         let rb = n.r[ju];
@@ -724,5 +813,54 @@ mod tests {
         let per = start.elapsed().as_secs_f64() * 1e3 / 50.;
         println!("1500 nodes / {} links: {per:.3} ms per tick", links.len());
         assert!(nodes.x.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn shrinking_nodes_skips_out_of_bounds_links() {
+        let (mut nodes, links) = chain(20);
+        let mut sim = Simulation::default();
+        sim.set_graph(20, &links, &[]);
+        nodes.resize(5);
+        sim.tick(&mut nodes, 10);
+        assert!(nodes.x.iter().chain(&nodes.y).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn overflow_and_sparse_group_ids_are_ignored_safely() {
+        let (mut nodes, links) = chain(10);
+        let mut sim = Simulation::default();
+        sim.set_graph(10, &links, &[0, i32::MAX, 1_000_000_000, -5, 0, 1, 10, 999, -1, 0]);
+        sim.tick(&mut nodes, 20);
+        assert!(nodes.x.iter().chain(&nodes.y).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn single_nan_node_does_not_poison_healthy_nodes_and_repairs_bad_pin() {
+        let mut nodes = Nodes::default();
+        nodes.resize(6);
+        for i in 0..6 {
+            nodes.x[i] = 1000. + i as f64 * 100.;
+            nodes.y[i] = 1000.;
+            nodes.r[i] = 10.;
+        }
+        nodes.fx[2] = 1200.;
+        nodes.fy[2] = 1000.;
+        nodes.x[4] = f64::NAN;
+        let mut sim = Simulation::default();
+        sim.set_graph(6, &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)], &[]);
+        sim.tick(&mut nodes, 1);
+        assert!(nodes.x.iter().chain(&nodes.y).all(|v| v.is_finite()));
+        assert!(sim.moved_pins().is_empty());
+        assert_eq!((nodes.x[2], nodes.y[2]), (1200., 1000.));
+        for i in [0, 1, 3, 5] {
+            assert!(nodes.x[i] > 500. && nodes.y[i] > 500., "healthy node {i} was poisoned: ({}, {})", nodes.x[i], nodes.y[i]);
+        }
+
+        // Now corrupt node 2's pin while x/y are finite: must repair and record pin 2.
+        nodes.fx[2] = f64::INFINITY;
+        sim.tick(&mut nodes, 1);
+        assert_eq!(sim.moved_pins(), &[2]);
+        assert!(nodes.fx[2].is_finite() && nodes.fy[2].is_finite());
+        assert_eq!((nodes.fx[2], nodes.fy[2]), (nodes.x[2], nodes.y[2]));
     }
 }

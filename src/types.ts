@@ -53,6 +53,28 @@ export interface GraphData<N = unknown, E = unknown> {
   edges: GraphEdge<E>[];
 }
 
+/** Readonly-friendly graph data accepted by `GraphEngine.setData`, `setDataAsync`, and `mergeGraphData`. */
+export interface GraphDataInput<N = unknown, E = unknown> {
+  readonly nodes: readonly GraphNode<N>[];
+  readonly edges: readonly GraphEdge<E>[];
+}
+
+/** Axis-aligned bounding box in graph coordinates. */
+export interface GraphBounds {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** Target passed to `GraphEngine.setSelected`: a node, edge, collapsed group, or edge bundle. */
+export type SelectionTarget =
+  | { kind: "node"; id: string }
+  | { kind: "edge"; id: string }
+  | { kind: "group"; id: string }
+  | { kind: "bundle"; id: string }
+  | { kind: "bundle"; from: string; to: string };
+
 /** An edge as the view resolved it: its id is always set. */
 export interface ResolvedEdge<E = unknown> extends GraphEdge<E> {
   id: string;
@@ -155,7 +177,7 @@ export interface GraphColors {
   text?: string;
   /** The halo behind captions, and the ring that separates overlapping nodes. */
   surface?: string;
-  /** Edge strokes. */
+  /** Edge strokes. Unset, each edge takes its source node's color, faint (fainter in dense graphs). */
   edge?: string;
   /** Edges of the hovered or selected node. */
   edgeHighlight?: string;

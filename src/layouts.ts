@@ -2,6 +2,7 @@
  * Static layouts: each computes a target position per node, which the view then animates toward.
  * Pure TypeScript, no NSH imports.
  */
+import { naturalCompare } from "./palette";
 import type { HierarchicalConfig } from "./types";
 
 export interface LayoutNode {
@@ -38,7 +39,11 @@ export function hierarchicalLayout(
   if (n === 0) return [];
 
   const out: number[][] = Array.from({ length: n }, () => []);
-  for (const e of edges) if (e.source !== e.target) out[e.source].push(e.target);
+  for (const e of edges) {
+    if (e.source !== e.target && e.source >= 0 && e.source < n && e.target >= 0 && e.target < n) {
+      out[e.source].push(e.target);
+    }
+  }
 
   // 1. Break cycles: DFS, dropping edges that go back to a node on the stack.
   const state = new Uint8Array(n); // 0 new, 1 on stack, 2 done
@@ -92,7 +97,9 @@ export function hierarchicalLayout(
     layer[v] = Math.max(layer[v], min - 1);
   }
 
-  const layerCount = Math.max(...layer) + 1;
+  let maxLayer = 0;
+  for (let v = 0; v < n; v++) if (layer[v] > maxLayer) maxLayer = layer[v];
+  const layerCount = maxLayer + 1;
   const layers: number[][] = Array.from({ length: layerCount }, () => []);
   for (let v = 0; v < n; v++) layers[layer[v]].push(v);
 
@@ -105,15 +112,15 @@ export function hierarchicalLayout(
   const pos = new Array<number>(n).fill(0);
   const reindex = (l: number[]) => l.forEach((v, i) => (pos[v] = i));
   layers.forEach(reindex);
+  const bary = new Float64Array(n);
   const sweep = (l: number, ref: number) => {
-    const bary = new Map<number, number>();
     for (const v of layers[l]) {
       let sum = 0;
       let count = 0;
       for (const w of undirected[v]) if (layer[w] === ref) { sum += pos[w]; count++; }
-      bary.set(v, count ? sum / count : pos[v]);
+      bary[v] = count ? sum / count : pos[v];
     }
-    layers[l].sort((a, b) => bary.get(a)! - bary.get(b)! || pos[a] - pos[b]);
+    layers[l].sort((a, b) => bary[a] - bary[b] || pos[a] - pos[b]);
     reindex(layers[l]);
   };
   for (let iter = 0; iter < 6; iter++) {
@@ -128,24 +135,51 @@ export function hierarchicalLayout(
   const result: Positions = new Array(n);
   const placed: { layer: number[]; across: number; subRows: number; subGap: number }[] = [];
   let across = 0;
-  for (const layer of layers) {
-    const subRows = Math.ceil(layer.length / perRow) || 1;
+  for (const lyr of layers) {
+    const subRows = Math.ceil(lyr.length / perRow) || 1;
     // Far enough apart that neighbors on adjacent sub-rows never touch.
-    const subGap = Math.max(c.layerGap * 0.45, Math.max(...layer.map((v) => nodes[v].r)) * 2 + 8);
-    placed.push({ layer, across, subRows, subGap });
+    let maxR = 0;
+    for (let k = 0; k < lyr.length; k++) {
+      const r = nodes[lyr[k]].r;
+      if (r > maxR) maxR = r;
+    }
+    const subGap = Math.max(c.layerGap * 0.45, maxR * 2 + 8);
+    placed.push({ layer: lyr, across, subRows, subGap });
     across += (subRows - 1) * subGap + c.layerGap;
   }
   const depth = across - c.layerGap;
-  for (const { layer, across: top, subRows, subGap } of placed) {
-    const widths = layer.map((v) => nodes[v].r * 2);
-    const total = widths.reduce((sum, w) => sum + w, 0) + c.nodeGap * Math.max(0, layer.length - 1);
-    let cursor = 0;
-    layer.forEach((v, j) => {
-      const center = cursor + widths[j] / 2;
-      cursor += widths[j] + c.nodeGap;
-      const along = (center - total / 2) / subRows;
-      result[v] = orient(along, top + (j % subRows) * subGap - depth / 2, c.direction);
-    });
+  for (const { layer: lyr, across: top, subRows, subGap } of placed) {
+    const len = lyr.length;
+    if (len === 0) continue;
+    const alongs = new Float64Array(len);
+    const subRight = new Float64Array(subRows);
+    subRight.fill(-Infinity);
+    let minEdge = Infinity;
+    let maxEdge = -Infinity;
+    let prevAlong = 0;
+    let prevR = 0;
+    for (let j = 0; j < len; j++) {
+      const r = nodes[lyr[j]].r;
+      const row = j % subRows;
+      let x: number;
+      if (j === 0) {
+        x = r;
+      } else {
+        const stagger = prevAlong + Math.max(1e-6, (prevR + r + c.nodeGap) / subRows);
+        const rowNeed = j >= subRows ? subRight[row] + c.nodeGap + r : -Infinity;
+        x = stagger > rowNeed ? stagger : rowNeed;
+      }
+      alongs[j] = x;
+      subRight[row] = x + r;
+      if (x - r < minEdge) minEdge = x - r;
+      if (x + r > maxEdge) maxEdge = x + r;
+      prevAlong = x;
+      prevR = r;
+    }
+    const mid = (minEdge + maxEdge) / 2;
+    for (let j = 0; j < len; j++) {
+      result[lyr[j]] = orient(alongs[j] - mid, top + (j % subRows) * subGap - depth / 2, c.direction);
+    }
   }
   return result;
 }
@@ -185,7 +219,8 @@ export function gridLayout(nodes: LayoutNode[]): Positions {
   const order = sortedIndices(nodes);
   const cols = Math.ceil(Math.sqrt(n));
   const rows = Math.ceil(n / cols);
-  const maxR = Math.max(...nodes.map((v) => v.r));
+  let maxR = 0;
+  for (let i = 0; i < n; i++) if (nodes[i].r > maxR) maxR = nodes[i].r;
   const step = maxR * 2 + 48;
   const result: Positions = new Array(n);
   order.forEach((v, i) => {
@@ -196,17 +231,26 @@ export function gridLayout(nodes: LayoutNode[]): Positions {
   return result;
 }
 
+/**
+ * The nodes by group, then category (both in natural order), then busiest first. The groups and categories are
+ * ranked once, so the sort compares numbers: comparing their names node against node took seconds on QuickJS
+ * for a few thousand nodes (`naturalCompare` runs regular expressions), more than NSH allows one call.
+ */
 function sortedIndices(nodes: LayoutNode[]): number[] {
-  return nodes
-    .map((_, i) => i)
-    .sort((a, b) => {
-      const A = nodes[a];
-      const B = nodes[b];
-      return (
-        (A.group ?? "").localeCompare(B.group ?? "") ||
-        A.category.localeCompare(B.category) ||
-        B.degree - A.degree ||
-        a - b
-      );
-    });
+  const rankOf = (values: Iterable<string>) => {
+    const sorted = [...new Set(values)].sort(naturalCompare);
+    return new Map(sorted.map((v, i) => [v, i]));
+  };
+  const groups = rankOf(nodes.map((n) => n.group ?? ""));
+  const categories = rankOf(nodes.map((n) => n.category));
+  const n = nodes.length;
+  const g = new Float64Array(n);
+  const c = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    g[i] = groups.get(nodes[i].group ?? "")!;
+    c[i] = categories.get(nodes[i].category)!;
+  }
+  const order = new Array<number>(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  return order.sort((a, b) => g[a] - g[b] || c[a] - c[b] || nodes[b].degree - nodes[a].degree || a - b);
 }

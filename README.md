@@ -18,8 +18,10 @@ model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, cont
   context menu.
   Hovering highlights neighbors and shows a tooltip. Arrow keys walk the graph; `+`/`-`/`0` zoom and fit; `p` pins;
   Esc clears.
-- **Drawing**: edges batched by state, with arrows; curved parallel edges and self loops; edge captions; community
-  hulls; degree-based node sizing; captions inside or under nodes, with collision culling in `auto` mode.
+- **Drawing**: edges batched by state, with arrows, and tinted with their source node's color (faint, fainter in
+  dense graphs) unless `colors.edge` is set; curved parallel edges and self loops; edge captions; community
+  hulls; degree-based node sizing; captions inside or under nodes, with collision culling in `auto` mode. Seen
+  whole, the hubs (nodes far busier than typical) stay captioned, in bigger type the busier they are.
 - **Communities**: [collapse a group](#communities) into one super node with its member count; edges to it are
   bundled per direction and captioned `×N`. Double-tap (or Enter) expands it, members back where they were.
 - **Colors**: theme tokens (light and dark) plus a categorical palette validated for color-blind viewers. Its
@@ -27,8 +29,11 @@ model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, cont
   when others are filtered out.
 - **Data**: pass `data`. Changes are diffed by id, so nodes keep their positions, pins and selection; new nodes
   start next to a neighbor. [Amazon Neptune](#amazon-neptune) query results (openCypher and Gremlin) convert
-  directly, and a small client queries Neptune over HTTPS with IAM (SigV4) signing.
-- **Export**: `controller.toImage()` renders the whole graph to a PNG through `OffscreenCanvas`.
+  directly, and a small client queries Neptune over HTTPS with IAM (SigV4) signing. Past 20,000 nodes + edges, the
+  view loads data a slice at a time (`GraphEngine.setDataAsync`), so the app keeps answering and graphs too large
+  to load in one 2 s call still load: up to about 145,000 nodes + links with the Rust backend.
+- **Export**: `controller.toImage()` renders the whole graph to a PNG through `OffscreenCanvas`. It waits for a
+  graph still loading, and draws a graph too big for `maxSize` (default 8,192 px a side) smaller instead of failing.
 
 ## Install
 
@@ -230,9 +235,10 @@ function Routes() {
 
 ### Without the view
 
-`GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout`, `renderGraph`,
-`fromOpenCypher` and `fromGremlin` are plain TypeScript with no NSH imports. Use them to lay out graphs headless,
-to draw into any Canvas 2D context, or to read Neptune results anywhere.
+`GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout`, `pivotLayout` (a starting
+layout from graph distances), `renderGraph`, `fromOpenCypher` and `fromGremlin` are plain TypeScript with no NSH
+imports. Use them to lay out graphs headless, to draw into any Canvas 2D context, or to read Neptune results
+anywhere.
 
 ## How it works
 

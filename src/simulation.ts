@@ -72,9 +72,17 @@ export class ForceSimulation {
   private linkTarget = new Int32Array(0);
   private linkStrength = new Float64Array(0);
   private linkBias = new Float64Array(0);
+  /** Per node: dense group index (-1 for none) and reusable scratch arrays for TS `applyGroups`. */
+  private nodeGroup = new Int32Array(0);
+  private groupCount = 0;
+  private groupSumX = new Float64Array(0);
+  private groupSumY = new Float64Array(0);
+  private groupSize = new Int32Array(0);
   /** The Rust layout the ticks run on, when `setNativeBackend` registered one; null runs them here. */
   private native: NativeForceLayout | null = null;
   private state = new Float64Array(0);
+  private updateBuf = new Float64Array(0);
+  private patchBuf = new Float64Array(0);
   /**
    * Whether the Rust layout keeps the nodes' state between ticks (a backend with `run`): JS then sends
    * only what it changed (`changed`, `changedAll`) and reads back positions, instead of copying every
@@ -98,7 +106,11 @@ export class ForceSimulation {
     this.config = { ...DEFAULT_FORCE, ...config };
     if (native) {
       this.native = new native.ForceLayout();
-      this.kept = typeof this.native.run === "function" && typeof this.native.load === "function";
+      this.kept =
+        typeof this.native.run === "function" &&
+        typeof this.native.load === "function" &&
+        typeof this.native.update === "function" &&
+        typeof this.native.patch === "function";
       this.pushConfig();
     }
   }
@@ -119,28 +131,61 @@ export class ForceSimulation {
   /** Replaces the nodes and links. Node objects are used as given, so their positions carry over. */
   setGraph(nodes: SimNode[], links: SimLink[]) {
     // The velocities live in Rust between ticks: bring them back to the nodes first, so the ones that stay
-    // keep moving as they were (as they do in TypeScript).
-    if (this.kept) this.pullVelocities();
+    // keep moving as they were (as they do in TypeScript), unless JS explicitly requested a velocity reset.
+    if (this.kept && this.pendingAll !== 2) this.pullVelocities();
     this.nodes = nodes;
     this.links = links;
-    if (this.native) this.pushGraph();
-    if (this.kept) this.loadState();
-    const count = new Array<number>(nodes.length).fill(0);
-    for (const l of links) {
-      count[l.source]++;
-      count[l.target]++;
+    if (this.native) {
+      this.pushGraph();
+      if (this.kept) this.loadState();
+      return;
     }
-    const m = links.length;
+    const n = nodes.length;
+    const count = new Int32Array(n);
+    let m = 0;
+    for (let i = 0; i < links.length; i++) {
+      const s = links[i].source;
+      const t = links[i].target;
+      if (!(s >= 0 && s < n && t >= 0 && t < n)) continue;
+      count[s]++;
+      count[t]++;
+      m++;
+    }
     this.linkSource = new Int32Array(m);
     this.linkTarget = new Int32Array(m);
     this.linkStrength = new Float64Array(m);
     this.linkBias = new Float64Array(m);
-    links.forEach((l, i) => {
-      this.linkSource[i] = l.source;
-      this.linkTarget[i] = l.target;
-      this.linkStrength[i] = 1 / Math.max(1, Math.min(count[l.source], count[l.target]));
-      this.linkBias[i] = count[l.source] / Math.max(1, count[l.source] + count[l.target]);
-    });
+    for (let i = 0, k = 0; i < links.length; i++) {
+      const s = links[i].source;
+      const t = links[i].target;
+      if (!(s >= 0 && s < n && t >= 0 && t < n)) continue;
+      this.linkSource[k] = s;
+      this.linkTarget[k] = t;
+      const cs = count[s];
+      const ct = count[t];
+      this.linkStrength[k] = 1 / Math.max(1, Math.min(cs, ct));
+      this.linkBias[k] = cs / Math.max(1, cs + ct);
+      k++;
+    }
+    if (this.nodeGroup.length < n) this.nodeGroup = new Int32Array(n);
+    const ng = this.nodeGroup;
+    const gIndex = new Map<string, number>();
+    for (let i = 0; i < n; i++) {
+      const g = nodes[i].group;
+      if (g === null) {
+        ng[i] = -1;
+      } else {
+        let idx = gIndex.get(g);
+        if (idx === undefined) gIndex.set(g, (idx = gIndex.size));
+        ng[i] = idx;
+      }
+    }
+    this.groupCount = gIndex.size;
+    if (this.groupSumX.length < this.groupCount) {
+      this.groupSumX = new Float64Array(this.groupCount);
+      this.groupSumY = new Float64Array(this.groupCount);
+      this.groupSize = new Int32Array(this.groupCount);
+    }
   }
 
   setConfig(config: Partial<ForceConfig>) {
@@ -151,20 +196,30 @@ export class ForceSimulation {
   /** Hands the links and groups to the Rust layout (groups as indices). */
   private pushGraph() {
     const nodes = this.nodes;
+    const n = nodes.length;
     const links = new Uint32Array(this.links.length * 2);
-    this.links.forEach((l, i) => {
-      links[i * 2] = l.source;
-      links[i * 2 + 1] = l.target;
-    });
-    const groups = new Int32Array(nodes.length);
+    let m = 0;
+    for (let i = 0; i < this.links.length; i++) {
+      const s = this.links[i].source;
+      const t = this.links[i].target;
+      if (!(s >= 0 && s < n && t >= 0 && t < n)) continue;
+      links[m * 2] = s;
+      links[m * 2 + 1] = t;
+      m++;
+    }
+    const groups = new Int32Array(n);
     const index = new Map<string, number>();
-    nodes.forEach((n, i) => {
-      if (n.group === null) return (groups[i] = -1);
-      let g = index.get(n.group);
-      if (g === undefined) index.set(n.group, (g = index.size));
+    for (let i = 0; i < n; i++) {
+      const group = nodes[i].group;
+      if (group === null) {
+        groups[i] = -1;
+        continue;
+      }
+      let g = index.get(group);
+      if (g === undefined) index.set(group, (g = index.size));
       groups[i] = g;
-    });
-    this.native!.setGraph(nodes.length, new Uint8Array(links.buffer), new Uint8Array(groups.buffer));
+    }
+    this.native!.setGraph(n, new Uint8Array(links.buffer, 0, m * 8), new Uint8Array(groups.buffer));
   }
 
   /**
@@ -173,7 +228,6 @@ export class ForceSimulation {
    */
   changed(i: number) {
     if (!this.kept) return;
-    this.sync();
     this.pending.add(i);
     this.positions = null;
   }
@@ -184,23 +238,30 @@ export class ForceSimulation {
    */
   changedAll(resetVelocity = false) {
     if (!this.kept) return;
-    this.sync();
-    this.pendingAll = resetVelocity ? 2 : Math.max(this.pendingAll, 1) as 1 | 2;
+    // JS positions are now authoritative for all nodes: discard any unsynced native positions.
+    this.unsynced = false;
+    this.lastRun = null;
+    this.pending.clear();
+    this.pendingAll = resetVelocity ? 2 : (Math.max(this.pendingAll, 1) as 1 | 2);
     this.positions = null;
   }
 
-  /** Gives the nodes the positions of ticks run with `sync` false. */
+  /** Gives the nodes the positions of ticks run with `sync` false, without clobbering pending JS edits. */
   sync() {
     if (!this.unsynced || !this.lastRun) return;
     this.unsynced = false;
-    this.readRun(this.lastRun);
+    const bytes = this.lastRun;
+    this.lastRun = null;
+    if (this.pendingAll !== 0) return;
+    this.readRun(bytes, this.pending.size > 0 ? this.pending : null);
   }
 
   /** The whole state to the Rust layout, after `setGraph`. */
   private loadState() {
     // `var`s in the copying loops, for QuickJS: see the note in quadtree.ts.
     var nodes = this.nodes, n = nodes.length, i = 0, b = 0, node: SimNode;
-    var s = new Float64Array(n * 7);
+    if (this.state.length < n * 7) this.state = new Float64Array(n * 7);
+    var s = this.state;
     for (i = 0; i < n; i++) {
       node = nodes[i];
       b = i * 7;
@@ -212,7 +273,7 @@ export class ForceSimulation {
       s[b + 5] = node.fy ?? NaN;
       s[b + 6] = node.r;
     }
-    this.native!.load!(new Uint8Array(s.buffer));
+    this.native!.load!(new Uint8Array(s.buffer, 0, n * 7 * 8));
     this.pendingAll = 0;
     this.pending.clear();
     this.lastRun = null;
@@ -238,7 +299,8 @@ export class ForceSimulation {
   private flush() {
     var nodes = this.nodes, n = nodes.length, i = 0, b = 0, node: SimNode;
     if (this.pendingAll !== 0) {
-      var s = new Float64Array(n * 5);
+      if (this.updateBuf.length < n * 5) this.updateBuf = new Float64Array(n * 5);
+      var s = this.updateBuf;
       for (i = 0; i < n; i++) {
         node = nodes[i];
         b = i * 5;
@@ -248,9 +310,11 @@ export class ForceSimulation {
         s[b + 3] = node.fy ?? NaN;
         s[b + 4] = node.r;
       }
-      this.native!.update!(new Uint8Array(s.buffer), this.pendingAll === 2 ? 1 : 0);
+      this.native!.update!(new Uint8Array(s.buffer, 0, n * 5 * 8), this.pendingAll === 2 ? 1 : 0);
     } else if (this.pending.size > 0) {
-      var p = new Float64Array(this.pending.size * 6);
+      const need = this.pending.size * 6;
+      if (this.patchBuf.length < need) this.patchBuf = new Float64Array(need);
+      var p = this.patchBuf;
       b = 0;
       for (const j of this.pending) {
         node = nodes[j];
@@ -269,36 +333,52 @@ export class ForceSimulation {
     this.pending.clear();
   }
 
+  /** Validates a `ForceLayout.run` output buffer and returns its f64 view. */
+  private validateRun(bytes: Uint8Array): Float64Array {
+    const n = this.nodes.length;
+    if (bytes.byteLength % 8 !== 0 || bytes.byteLength < (n * 2 + 2) * 8) {
+      throw new Error(`ForceLayout.run returned ${bytes.byteLength} bytes for ${n} nodes`);
+    }
+    const out = f64View(bytes, bytes.byteLength / 8);
+    const moved = out[n * 2 + 1];
+    if (!Number.isInteger(moved) || moved < 0 || n * 2 + 2 + moved * 3 > out.length) {
+      throw new Error(`ForceLayout.run returned invalid moved pin count ${moved} in ${bytes.byteLength} bytes for ${n} nodes`);
+    }
+    return out;
+  }
+
   /** `run`'s result onto the nodes: positions, alpha, and the pins the tick moved. */
-  private readRun(bytes: Uint8Array) {
-    var nodes = this.nodes, n = nodes.length, i = 0, node: SimNode;
-    if (bytes.byteLength < (n * 2 + 2) * 8) throw new Error(`ForceLayout.run returned ${bytes.byteLength} bytes for ${n} nodes`);
-    var out = f64View(bytes, bytes.byteLength / 8);
+  private readRun(bytes: Uint8Array, skip: ReadonlySet<number> | null = null) {
+    var nodes = this.nodes, n = nodes.length, i = 0, idx = 0, node: SimNode;
+    var out = this.validateRun(bytes);
     for (i = 0; i < n; i++) {
+      if (skip !== null && skip.has(i)) continue;
       node = nodes[i];
       node.x = out[i * 2];
       node.y = out[i * 2 + 1];
     }
     this.alpha = out[n * 2];
-    var moved = out[n * 2 + 1], b = n * 2 + 2;
+    var moved = out[n * 2 + 1], b = n * 2 + 2, fx = 0, fy = 0;
     for (i = 0; i < moved; i++, b += 3) {
-      node = nodes[out[b]];
-      if (node && node.fx !== null) {
-        node.fx = out[b + 1];
-        node.fy = out[b + 2];
-      }
+      idx = out[b];
+      if (skip !== null && skip.has(idx)) continue;
+      node = nodes[idx];
+      if (!node) continue;
+      fx = out[b + 1];
+      fy = out[b + 2];
+      if (node.fx !== null && !Number.isNaN(fx)) node.fx = fx;
+      if (node.fy !== null && !Number.isNaN(fy)) node.fy = fy;
     }
   }
 
   /** `iterations` ticks on the state the Rust layout keeps; the nodes get the positions unless `sync` is false. */
   private tickKept(iterations: number, sync: boolean) {
-    if (this.unsynced && (this.pendingAll !== 0 || this.pending.size > 0)) this.sync();
     this.flush();
     const bytes = this.native!.run!(iterations, this.alpha, this.alphaTarget);
+    const out = this.validateRun(bytes);
     this.lastRun = bytes;
     // The alpha is needed now (it says whether to tick again); positions can wait for `sync`.
-    const n = this.nodes.length;
-    if (bytes.byteLength >= (n * 2 + 1) * 8) this.alpha = f64View(bytes, n * 2 + 1)[n * 2];
+    this.alpha = out[this.nodes.length * 2];
     this.unsynced = true;
     if (sync) this.sync();
     this.positions = bytes;
@@ -308,7 +388,7 @@ export class ForceSimulation {
   private tickNative(iterations: number) {
     // `var`s in the copying loops, for QuickJS: see the note in quadtree.ts.
     var nodes = this.nodes, n = nodes.length, i = 0, b = 0, node: SimNode;
-    if (this.state.length !== n * 7) this.state = new Float64Array(n * 7);
+    if (this.state.length < n * 7) this.state = new Float64Array(n * 7);
     var s = this.state;
     for (i = 0; i < n; i++) {
       node = nodes[i];
@@ -321,11 +401,11 @@ export class ForceSimulation {
       s[b + 5] = node.fy ?? NaN;
       s[b + 6] = node.r;
     }
-    const bytes = this.native!.tick(new Uint8Array(s.buffer), iterations, this.alpha, this.alphaTarget);
-    if (bytes.byteLength < (n * 6 + 1) * 8) throw new Error(`ForceLayout.tick returned ${bytes.byteLength} bytes for ${n} nodes`);
-    // A Float64Array needs its offset aligned to 8: copy when it is not.
-    const aligned = bytes.byteOffset % 8 === 0 ? bytes : bytes.slice();
-    var out = new Float64Array(aligned.buffer, aligned.byteOffset, n * 6 + 1);
+    const bytes = this.native!.tick(new Uint8Array(s.buffer, 0, n * 7 * 8), iterations, this.alpha, this.alphaTarget);
+    if (bytes.byteLength % 8 !== 0 || bytes.byteLength < (n * 6 + 1) * 8) {
+      throw new Error(`ForceLayout.tick returned ${bytes.byteLength} bytes for ${n} nodes`);
+    }
+    var out = f64View(bytes, n * 6 + 1);
     for (i = 0; i < n; i++) {
       node = nodes[i];
       b = i * 6;
@@ -333,10 +413,8 @@ export class ForceSimulation {
       node.y = out[b + 1];
       node.vx = out[b + 2];
       node.vy = out[b + 3];
-      if (node.fx !== null) {
-        node.fx = out[b + 4];
-        node.fy = out[b + 5];
-      }
+      if (node.fx !== null && !Number.isNaN(out[b + 4])) node.fx = out[b + 4];
+      if (node.fy !== null && !Number.isNaN(out[b + 5])) node.fy = out[b + 5];
     }
     this.alpha = out[n * 6];
   }
@@ -367,6 +445,7 @@ export class ForceSimulation {
     for (let k = 0; k < iterations; k++) {
       this.alpha += (this.alphaTarget - this.alpha) * c.alphaDecay;
       if (this.nodes.length === 0) continue;
+      this.sanitize();
       this.applyLinks();
       this.applyCharge();
       this.applyGravity();
@@ -377,6 +456,35 @@ export class ForceSimulation {
   }
 
   // The per-node and per-link loops below use `var`s, for QuickJS: see the note in quadtree.ts.
+
+  /** Repairs non-finite node state before forces run so one bad node cannot poison healthy nodes. */
+  private sanitize() {
+    var nodes = this.nodes, count = nodes.length, i = 0, n: SimNode;
+    var fxPinned = false, fyPinned = false, pinBad = false;
+    for (i = 0; i < count; i++) {
+      n = nodes[i];
+      if (n.r - n.r !== 0 || n.r < 0) n.r = 0;
+      if (n.vx - n.vx !== 0) n.vx = 0;
+      if (n.vy - n.vy !== 0) n.vy = 0;
+      fxPinned = n.fx !== null;
+      fyPinned = n.fy !== null;
+      pinBad = (fxPinned && n.fx! - n.fx! !== 0) || (fyPinned && n.fy! - n.fy! !== 0);
+      if (n.x - n.x !== 0 || n.y - n.y !== 0 || pinBad) {
+        if (!pinBad) {
+          if (n.x - n.x !== 0 && fxPinned) n.x = n.fx!;
+          if (n.y - n.y !== 0 && fyPinned) n.y = n.fy!;
+        }
+        if (pinBad || n.x - n.x !== 0 || n.y - n.y !== 0) {
+          n.x = (this.random() - 0.5) * 100;
+          n.y = (this.random() - 0.5) * 100;
+          n.vx = 0;
+          n.vy = 0;
+          if (fxPinned) n.fx = n.x;
+          if (fyPinned) n.fy = n.y;
+        }
+      }
+    }
+  }
 
   /** Moves the nodes by their decayed velocities (pinned ones stay on their pins). */
   private integrate() {
@@ -410,13 +518,14 @@ export class ForceSimulation {
         n.x = (this.random() - 0.5) * 100;
         n.y = (this.random() - 0.5) * 100;
         n.vx = n.vy = 0;
-        if (n.fx !== null) { n.fx = n.x; n.fy = n.y; }
+        if (n.fx !== null) n.fx = n.x;
+        if (n.fy !== null) n.fy = n.y;
       }
     }
   }
 
   private jiggle() {
-    return (this.random() - 0.5) * 1e-6;
+    return (this.random() - 0.5 || 0.5) * 1e-6;
   }
 
   private applyLinks() {
@@ -429,7 +538,7 @@ export class ForceSimulation {
       if (s === t) continue;
       x = t.x + t.vx - s.x - s.vx || this.jiggle();
       y = t.y + t.vy - s.y - s.vy || this.jiggle();
-      l = sqrt(x * x + y * y);
+      l = sqrt(x * x + y * y) || 1e-6;
       l = ((l - (base + (s.r + t.r) * 0.5)) / l) * alpha * strength[i];
       x *= l;
       y *= l;
@@ -468,22 +577,33 @@ export class ForceSimulation {
   }
 
   private applyGroups() {
-    const sums = new Map<string, { x: number; y: number; n: number }>();
-    for (const n of this.nodes) {
-      if (n.group === null) continue;
-      let s = sums.get(n.group);
-      if (!s) sums.set(n.group, (s = { x: 0, y: 0, n: 0 }));
-      s.x += n.x;
-      s.y += n.y;
-      s.n++;
+    var gCount = this.groupCount;
+    if (gCount === 0) return;
+    var nodes = this.nodes, count = nodes.length, groups = this.nodeGroup;
+    var sx = this.groupSumX, sy = this.groupSumY, gn = this.groupSize;
+    var i = 0, g = 0, c = 0, n: SimNode;
+    for (i = 0; i < gCount; i++) {
+      sx[i] = 0;
+      sy[i] = 0;
+      gn[i] = 0;
     }
-    const k = this.config.groupStrength * this.alpha;
-    for (const n of this.nodes) {
-      if (n.group === null) continue;
-      const s = sums.get(n.group)!;
-      if (s.n < 2) continue;
-      n.vx += (s.x / s.n - n.x) * k;
-      n.vy += (s.y / s.n - n.y) * k;
+    for (i = 0; i < count; i++) {
+      g = groups[i];
+      if (g < 0) continue;
+      n = nodes[i];
+      sx[g] += n.x;
+      sy[g] += n.y;
+      gn[g]++;
+    }
+    var k = this.config.groupStrength * this.alpha;
+    for (i = 0; i < count; i++) {
+      g = groups[i];
+      if (g < 0) continue;
+      c = gn[g];
+      if (c < 2) continue;
+      n = nodes[i];
+      n.vx += (sx[g] / c - n.x) * k;
+      n.vy += (sy[g] / c - n.y) * k;
     }
   }
 

@@ -25,6 +25,12 @@ test("the generated graphs are well formed and the sizes VivaGraph's examples us
   const l = lattice(30);
   expect(l.nodes.length).toBe(900);
   expect(l.edges.length).toBe(2 * 30 * 29);
+  // Colored by structure: eight branches, eight regions of about the same size.
+  expect(new Set(big.nodes.map((n) => n.category)).size).toBe(8);
+  const regions = new Map<string, number>();
+  for (const n of l.nodes) regions.set(n.category!, (regions.get(n.category!) ?? 0) + 1);
+  expect(regions.size).toBe(8);
+  for (const c of regions.values()) expect(c).toBeGreaterThan(90);
 });
 
 test("the gallery shows each VivaGraph example, switches to dark, and grows the dynamic graph on a tap", async () => {
