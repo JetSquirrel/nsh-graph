@@ -168,7 +168,26 @@ const CHUNK_MASK = 2047;
 const PIVOT_MIN_NODES = 100;
 /** How hot the force layout starts on positions from pivot MDS, which only need polishing. */
 const PIVOT_ALPHA = 0.5;
+/**
+ * How fast that settle cools, unless the app set `alphaDecay`: about 150 ticks instead of 270. Measured on a
+ * 13,000-node tree, a 60 × 60 grid and a 5,000-node scale-free graph: as even and as uncrowded as the default
+ * rate (the grid more even), in 45% fewer ticks.
+ */
+const PIVOT_ALPHA_DECAY = 0.04;
 const TWEEN_MS = 450;
+/**
+ * While the layout animates, each frame ticks for up to this long (at least once, at most `MAX_TICKS_PER_FRAME`
+ * times), so a cheap tick does not make the layout wait on drawing. 8 ms, as VivaGraphJS budgets on desktops.
+ */
+const FRAME_LAYOUT_MS = 8;
+/** At most this many ticks a frame, so a small graph is still seen settling rather than jumping into place. */
+const MAX_TICKS_PER_FRAME = 4;
+/**
+ * When drawing a frame takes longer than the budget, the layout gets about as long as the drawing does, up to
+ * this: on a big graph drawing dominates (34 ms of JS a frame at 13,000 nodes, before the host paints), and one
+ * tick a frame would leave the layout waiting on it.
+ */
+const MAX_FRAME_LAYOUT_MS = 40;
 const VIEW_TWEEN_MS = 300;
 
 export class GraphEngine<N = unknown, E = unknown> {
@@ -249,6 +268,11 @@ export class GraphEngine<N = unknown, E = unknown> {
   private marqueeBase: string[] | null = null;
   /** Layout ticks wait until then (ms, `performance.now`) while the user pans or zooms. */
   private layoutHold = 0;
+  /** What drawing the last frame cost in JS, in ms: the view sets it, and the layout gets about as long (see `step`). */
+  lastDrawMs = 0;
+  /** When the last frame's `step` ran, and how long its layout took (ms): the rest of a frame is drawing. */
+  private lastStepAt = -1;
+  private lastLayoutMs = 0;
   /** What the last layout tick cost, in ms. */
   lastTickMs = 0;
   /**
@@ -259,6 +283,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   hubDegree = Infinity;
   /** The busiest drawn node's degree. */
   maxDegree = 0;
+  /** The drawn hubs' indices, busiest first: what the renderer captions when the graph is seen whole. */
+  hubIndices: number[] = [];
   /** When the last reduced-motion progress was shown (ms). */
   private lastQuietDraw = -Infinity;
 
@@ -615,6 +641,9 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.edgeById = proj.edgeById;
     this.hubDegree = hubDegree;
     this.maxDegree = maxDegree;
+    const hubs: number[] = [];
+    if (hubDegree !== Infinity) for (const n of nodes) if (n.superOf === null && n.degree >= hubDegree) hubs.push(n.index);
+    this.hubIndices = hubs.sort((a, b) => nodes[b].degree - nodes[a].degree || a - b);
 
     // Truncate cached edge shapes so shrinking a large graph does not leak memory.
     this.shapes.length = 0;
@@ -641,7 +670,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     const first = !this.loaded;
     this.loaded = this.loaded || nodes.length > 0;
     if (first || proj.added > 0 || proj.removed > 0) {
-      this.runLayout(first ? (this.pivotPlaced ? PIVOT_ALPHA : 1) : alpha ?? (proj.added > 0 ? 0.6 : 0.3), first);
+      this.runLayout(first ? 1 : alpha ?? (proj.added > 0 ? 0.6 : 0.3), first);
     }
     this.geometryVersion++;
     this.dirty = true;
@@ -930,7 +959,12 @@ export class GraphEngine<N = unknown, E = unknown> {
     const o = this.options;
     if (o.layout === "force") {
       this.tween = null;
-      this.sim.reheat(alpha);
+      if (first && this.pivotPlaced) {
+        // Positions from graph distances only need polishing: start cooler, and cool faster.
+        this.sim.start(PIVOT_ALPHA, o.force?.alphaDecay === undefined ? PIVOT_ALPHA_DECAY : null);
+      } else {
+        this.sim.reheat(alpha);
+      }
       if (first) {
         this.warmUp();
         if (this.autoFit) this.fit(false);
@@ -1037,9 +1071,23 @@ export class GraphEngine<N = unknown, E = unknown> {
       }
       busy = busy || this.sim.running;
     } else if (this.options.layout === "force" && this.sim.running) {
+      // The rest of the last frame (drawing, in JS and natively) gives the layout's budget for this one. A long
+      // gap means the layout was idle (or the app was in the background), which says nothing about drawing.
+      const since = this.lastStepAt >= 0 ? time - this.lastStepAt : Infinity;
+      const interval = since < 250 ? since : 0;
+      this.lastStepAt = time;
+      const otherMs = Math.max(this.lastDrawMs, interval - this.lastLayoutMs);
+      const budget = this.frameLayoutBudget(otherMs);
       const t0 = now();
-      this.sim.tick();
-      this.lastTickMs = now() - t0;
+      let ticks = 0;
+      do {
+        this.sim.tick(1, false);
+        ticks++;
+        // Another tick only if one more, at this frame's pace, still fits the budget.
+      } while (this.sim.running && ticks < MAX_TICKS_PER_FRAME && ((now() - t0) * (ticks + 1)) / ticks <= budget);
+      this.sim.sync();
+      this.lastLayoutMs = now() - t0;
+      this.lastTickMs = this.lastLayoutMs / ticks;
       this.geometryVersion++;
       this.dirty = true;
       busy = busy || this.sim.running;
@@ -1058,6 +1106,11 @@ export class GraphEngine<N = unknown, E = unknown> {
       else busy = true;
     }
     return busy;
+  }
+
+  /** How long this frame's layout may tick: the base budget, or about as long as the rest of a frame takes when that is more. */
+  private frameLayoutBudget(otherMs: number): number {
+    return Math.max(FRAME_LAYOUT_MS, Math.min(otherMs, MAX_FRAME_LAYOUT_MS));
   }
 
   /** Whether to redraw; clears the flag. */

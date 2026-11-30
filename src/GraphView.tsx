@@ -85,6 +85,11 @@ export interface GraphViewProps<N = unknown, E = unknown> {
   minZoom?: number;
   /** Default 6. */
   maxZoom?: number;
+  /**
+   * Settle without animating: the layout runs in short slices and shows its progress twice a second.
+   * Default: the system setting.
+   */
+  reduceMotion?: boolean;
 
   /** Colors over the theme's. */
   colors?: GraphColors;
@@ -267,7 +272,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       stickyDrag: props.stickyDrag ?? false,
       minZoom: props.minZoom ?? 0.05,
       maxZoom: props.maxZoom ?? 6,
-      reduceMotion: reduceMotion(),
+      reduceMotion: props.reduceMotion ?? reduceMotion(),
     };
     untracked(() => {
       // While a large graph loads, the options wait for it: applying them now would finish the load in one
@@ -702,7 +707,9 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
             return;
           }
           engine.setSize(size.width, size.height);
+          const drawStart = performance.now();
           renderGraph(cx, engine, t, size.width, size.height, PATHS);
+          engine.lastDrawMs = performance.now() - drawStart;
           // The first draw may have fitted the view: let the loop pick up from here.
           untracked(wake);
         }}

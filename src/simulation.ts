@@ -60,6 +60,8 @@ export class ForceSimulation {
   links: SimLink[] = [];
   config: ForceConfig;
   alpha = 1;
+  /** A cooling rate for this settle only (see `start`), in place of `config.alphaDecay`; null: the config's. */
+  private settleDecay: number | null = null;
   /** Kept above zero while a node is dragged, so the layout stays warm around it. */
   alphaTarget = 0;
 
@@ -124,7 +126,7 @@ export class ForceSimulation {
     const c = this.config;
     this.native?.setConfig([
       c.linkDistance, c.charge, c.theta, c.chargeDistanceMax, c.collidePadding,
-      c.gravity, c.groupStrength, c.velocityDecay, c.alphaDecay, c.alphaMin,
+      c.gravity, c.groupStrength, c.velocityDecay, this.settleDecay ?? c.alphaDecay, c.alphaMin,
     ]);
   }
 
@@ -424,9 +426,25 @@ export class ForceSimulation {
     return this.alpha >= this.config.alphaMin || this.alphaTarget > 0;
   }
 
-  /** Warms the layout back up (to at least `alpha`). */
+  /** Warms the layout back up (to at least `alpha`), cooling at the config's rate again. */
   reheat(alpha = 1) {
     this.alpha = Math.max(this.alpha, alpha);
+    this.useDecay(null);
+  }
+
+  /**
+   * Starts a settle at exactly `alpha` (lower than now, too: for positions that only need polishing), cooling
+   * at `decay` instead of the config's rate until the next `reheat` or `start`.
+   */
+  start(alpha: number, decay: number | null = null) {
+    this.alpha = alpha;
+    this.useDecay(decay);
+  }
+
+  private useDecay(decay: number | null) {
+    if (decay === this.settleDecay) return;
+    this.settleDecay = decay;
+    this.pushConfig();
   }
 
   stop() {
@@ -443,7 +461,7 @@ export class ForceSimulation {
     if (this.native) return this.tickNative(iterations);
     const c = this.config;
     for (let k = 0; k < iterations; k++) {
-      this.alpha += (this.alphaTarget - this.alpha) * c.alphaDecay;
+      this.alpha += (this.alphaTarget - this.alpha) * (this.settleDecay ?? c.alphaDecay);
       if (this.nodes.length === 0) continue;
       this.sanitize();
       this.applyLinks();

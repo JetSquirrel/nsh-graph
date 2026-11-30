@@ -368,6 +368,9 @@ impl Simulation {
 
 const MAX_DEPTH: u32 = 24;
 const NONE: i32 = -1;
+/// A leaf holds up to this many points before it splits. The force walks the tree once per leaf rather
+/// than once per node, and shares what it finds with the leaf's points.
+const LEAF_POINTS: usize = 12;
 
 #[derive(Clone, Copy, Default)]
 struct Quad {
@@ -378,79 +381,38 @@ struct Quad {
     cx: f64,
     cy: f64,
     kids: [i32; 4],
-    /// A leaf's first point, -1 when empty.
-    head: i32,
-    depth: u32,
+    /// The quad's points: `order[start..end]`.
+    start: u32,
+    end: u32,
     leaf: bool,
 }
 
 #[derive(Default)]
 pub struct ManyBody {
     quads: Vec<Quad>,
-    /// The next point in the same leaf (coincident points), -1 at the end.
-    next: Vec<i32>,
-    stack: Vec<i32>,
-    /// The nodes in the order the force visits them (the tree's, leaf by leaf).
+    /// Node indices, sorted leaf by leaf: each quad's points are one range of it.
     order: Vec<u32>,
+    scratch: Vec<u32>,
+    /// The points' positions in `order`'s order, so a leaf's points sit next to each other.
+    px: Vec<f64>,
+    py: Vec<f64>,
+    /// Quads to split while building, with their depth.
+    building: Vec<(i32, u32)>,
+    leaves: Vec<i32>,
+    stack: Vec<i32>,
+    /// For the leaf being visited: the quads far enough to act as one body, and the ranges of points
+    /// near enough to count one by one.
+    far_x: Vec<f64>,
+    far_y: Vec<f64>,
+    far_v: Vec<f64>,
+    near: Vec<(u32, u32)>,
 }
 
 impl ManyBody {
-    fn new_quad(&mut self, x0: f64, y0: f64, size: f64, depth: u32) -> i32 {
-        self.quads.push(Quad { x0, y0, size, depth, head: NONE, leaf: true, kids: [NONE; 4], ..Quad::default() });
-        (self.quads.len() - 1) as i32
-    }
-
-    /// The child of q that (x, y) falls in, made if missing.
-    fn child(&mut self, q: i32, x: f64, y: f64) -> i32 {
-        let p = self.quads[q as usize];
-        let h = p.size / 2.;
-        let right = (x >= p.x0 + h) as usize;
-        let bottom = (y >= p.y0 + h) as usize;
-        let slot = bottom * 2 + right;
-        let mut c = p.kids[slot];
-        if c < 0 {
-            c = self.new_quad(p.x0 + right as f64 * h, p.y0 + bottom as f64 * h, h, p.depth + 1);
-            let p = &mut self.quads[q as usize];
-            p.kids[slot] = c;
-            p.leaf = false;
-        }
-        c
-    }
-
-    fn insert(&mut self, i: usize, px: &[f64], py: &[f64]) {
-        let (x, y) = (px[i], py[i]);
-        let mut q = 0i32;
-        loop {
-            if !self.quads[q as usize].leaf {
-                q = self.child(q, x, y);
-                continue;
-            }
-            let first = self.quads[q as usize].head;
-            if first < 0 {
-                self.quads[q as usize].head = i as i32;
-                self.next[i] = NONE;
-                return;
-            }
-            let f = first as usize;
-            // Coincident or too deep: share the leaf.
-            if (px[f] == x && py[f] == y) || self.quads[q as usize].depth >= MAX_DEPTH {
-                self.next[i] = first;
-                self.quads[q as usize].head = i as i32;
-                return;
-            }
-            // Split: the leaf's points (all at one place) move down into one child, then try again.
-            self.quads[q as usize].head = NONE;
-            let c = self.child(q, px[f], py[f]);
-            self.quads[c as usize].head = first;
-        }
-    }
-
-    /// Adds the many-body force to every node's velocity.
-    pub fn apply(&mut self, n: &mut Nodes, strength: f64, theta: f64, max_distance: f64, alpha: f64, random: &mut Lcg) {
+    /// Sorts the points into a tree whose leaves hold at most `LEAF_POINTS` (or are `MAX_DEPTH` deep, as
+    /// points at one place end up). Children always come after their parent.
+    fn build(&mut self, n: &Nodes) {
         let count = n.len();
-        if count == 0 || strength == 0. {
-            return;
-        }
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for i in 0..count {
             x0 = x0.min(n.x[i]);
@@ -459,30 +421,87 @@ impl ManyBody {
             y1 = y1.max(n.y[i]);
         }
         self.quads.clear();
-        self.next.clear();
-        self.next.resize(count, NONE);
-        self.new_quad(x0, y0, (x1 - x0).max(y1 - y0).max(1.) * 1.0001, 0);
-        for i in 0..count {
-            self.insert(i, &n.x, &n.y);
+        self.leaves.clear();
+        self.order.clear();
+        self.order.extend(0..count as u32);
+        self.scratch.resize(count, 0);
+        let size = (x1 - x0).max(y1 - y0).max(1.) * 1.0001;
+        self.quads.push(Quad { x0, y0, size, kids: [NONE; 4], start: 0, end: count as u32, leaf: true, ..Quad::default() });
+        self.building.clear();
+        self.building.push((0, 0));
+        while let Some((q, depth)) = self.building.pop() {
+            let p = self.quads[q as usize];
+            let (s, e) = (p.start as usize, p.end as usize);
+            if e - s <= LEAF_POINTS || depth >= MAX_DEPTH {
+                self.leaves.push(q);
+                continue;
+            }
+            // Count the points in each quadrant, then place them quadrant by quadrant.
+            let h = p.size / 2.;
+            let (mx, my) = (p.x0 + h, p.y0 + h);
+            let quadrant = |i: u32| ((n.y[i as usize] >= my) as usize) * 2 + (n.x[i as usize] >= mx) as usize;
+            let mut counts = [0usize; 4];
+            for &i in &self.order[s..e] {
+                counts[quadrant(i)] += 1;
+            }
+            let starts = [s, s + counts[0], s + counts[0] + counts[1], s + counts[0] + counts[1] + counts[2]];
+            let mut at = starts;
+            for k in s..e {
+                let i = self.order[k];
+                let c = quadrant(i);
+                self.scratch[at[c]] = i;
+                at[c] += 1;
+            }
+            self.order[s..e].copy_from_slice(&self.scratch[s..e]);
+            self.quads[q as usize].leaf = false;
+            for c in 0..4 {
+                if counts[c] == 0 {
+                    continue;
+                }
+                let kid = self.quads.len() as i32;
+                self.quads.push(Quad {
+                    x0: p.x0 + (c & 1) as f64 * h,
+                    y0: p.y0 + (c >> 1) as f64 * h,
+                    size: h,
+                    kids: [NONE; 4],
+                    start: starts[c] as u32,
+                    end: (starts[c] + counts[c]) as u32,
+                    leaf: true,
+                    ..Quad::default()
+                });
+                self.quads[q as usize].kids[c] = kid;
+                self.building.push((kid, depth + 1));
+            }
         }
+        self.px.clear();
+        self.py.clear();
+        self.px.extend(self.order.iter().map(|&i| n.x[i as usize]));
+        self.py.extend(self.order.iter().map(|&i| n.y[i as usize]));
+    }
+
+    /// Adds the many-body force to every node's velocity.
+    pub fn apply(&mut self, n: &mut Nodes, strength: f64, theta: f64, max_distance: f64, alpha: f64, random: &mut Lcg) {
+        let count = n.len();
+        if count == 0 || strength == 0. {
+            return;
+        }
+        self.build(n);
 
         // Accumulate: children always come after their parent, so walk the quads backwards.
         for q in (0..self.quads.len()).rev() {
-            let (mut v, mut sx, mut sy) = (0., 0., 0.);
             let quad = self.quads[q];
+            let (mut v, mut sx, mut sy) = (0., 0., 0.);
             if quad.leaf {
-                let mut c = 0u32;
-                let mut p = quad.head;
-                while p >= 0 {
-                    sx += n.x[p as usize];
-                    sy += n.y[p as usize];
-                    c += 1;
-                    p = self.next[p as usize];
-                }
-                if c > 0 {
-                    v = strength * c as f64;
-                    sx /= c as f64;
-                    sy /= c as f64;
+                let (s, e) = (quad.start as usize, quad.end as usize);
+                if e > s {
+                    for k in s..e {
+                        sx += self.px[k];
+                        sy += self.py[k];
+                    }
+                    let c = (e - s) as f64;
+                    v = strength * c;
+                    sx /= c;
+                    sy /= c;
                 }
             } else {
                 let mut w = 0.;
@@ -508,95 +527,94 @@ impl ManyBody {
             quad.cy = sy;
         }
 
-        // Visit the nodes leaf by leaf, as the tree holds them: neighbors walk nearly the same quads one
-        // after the other, which stay in the cache (about a fifth faster than index order at 5000 nodes).
-        // Each node's force is its own, so the order only changes which jiggle a coincident pair draws.
-        self.order.clear();
-        self.stack.clear();
-        self.stack.push(0);
-        while let Some(q) = self.stack.pop() {
-            let quad = &self.quads[q as usize];
-            if quad.leaf {
-                let mut p = quad.head;
-                while p >= 0 {
-                    self.order.push(p as u32);
-                    p = self.next[p as usize];
-                }
-            } else {
-                self.stack.extend(quad.kids.iter().rev().filter(|&&k| k >= 0));
-            }
-        }
-
         let theta2 = theta * theta;
         let max2 = if max_distance.is_infinite() { f64::INFINITY } else { max_distance * max_distance };
-        for o in 0..self.order.len() {
-            let i = self.order[o] as usize;
-            let (nx, ny) = (n.x[i], n.y[i]);
-            let (mut fx, mut fy) = (0., 0.);
+        for li in 0..self.leaves.len() {
+            let leaf = self.quads[self.leaves[li] as usize];
+            if leaf.end == leaf.start {
+                continue;
+            }
+            // A quad acts as one body when it is far from every one of the leaf's points: from the box
+            // around them, which is often much smaller than the leaf.
+            let (mut bx0, mut by0, mut bx1, mut by1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for k in leaf.start as usize..leaf.end as usize {
+                bx0 = bx0.min(self.px[k]);
+                by0 = by0.min(self.py[k]);
+                bx1 = bx1.max(self.px[k]);
+                by1 = by1.max(self.py[k]);
+            }
+            self.far_x.clear();
+            self.far_y.clear();
+            self.far_v.clear();
+            self.near.clear();
             self.stack.clear();
             self.stack.push(0);
             while let Some(q) = self.stack.pop() {
                 let quad = &self.quads[q as usize];
-                let v = quad.value;
-                if v == 0. {
+                if quad.value == 0. {
                     continue;
                 }
-                let mut x = quad.cx - nx;
-                let mut y = quad.cy - ny;
-                let mut l = x * x + y * y;
-                let w = quad.size;
-                if !quad.leaf && w * w < l * theta2 {
-                    // Far enough: the quad acts as one body.
-                    if l < max2 {
-                        if l < 1. {
-                            l = l.sqrt();
-                            if l == 0. {
-                                l = 1e-6;
-                            }
-                        }
-                        fx += x * v / l;
-                        fy += y * v / l;
-                    }
-                    continue;
-                }
-                if !quad.leaf {
+                let dx = (bx0 - quad.cx).max(quad.cx - bx1).max(0.);
+                let dy = (by0 - quad.cy).max(quad.cy - by1).max(0.);
+                if quad.size * quad.size < (dx * dx + dy * dy) * theta2 {
+                    self.far_x.push(quad.cx);
+                    self.far_y.push(quad.cy);
+                    self.far_v.push(quad.value);
+                } else if quad.leaf {
+                    self.near.push((quad.start, quad.end));
+                } else {
                     for &k in &quad.kids {
                         if k >= 0 {
                             self.stack.push(k);
                         }
                     }
-                    continue;
-                }
-                let mut p = quad.head;
-                while p >= 0 {
-                    let pi = p as usize;
-                    p = self.next[pi];
-                    if pi == i {
-                        continue;
-                    }
-                    x = n.x[pi] - nx;
-                    y = n.y[pi] - ny;
-                    l = x * x + y * y;
-                    if l >= max2 {
-                        continue;
-                    }
-                    if x == 0. {
-                        x = random.jiggle();
-                        l += x * x;
-                    }
-                    if y == 0. {
-                        y = random.jiggle();
-                        l += y * y;
-                    }
-                    if l < 1. {
-                        l = l.sqrt();
-                    }
-                    fx += x * strength / l;
-                    fy += y * strength / l;
                 }
             }
-            n.vx[i] += fx * alpha;
-            n.vy[i] += fy * alpha;
+
+            for k in leaf.start as usize..leaf.end as usize {
+                let (nx, ny) = (self.px[k], self.py[k]);
+                // Branch-free, so it vectorizes. A far body is never within a pixel of the point, so the
+                // clamp at 1 (rather than the near pairs' square root) only guards against dividing by 0.
+                let (far_x, far_y, far_v) = (&self.far_x[..], &self.far_y[..], &self.far_v[..]);
+                let (mut fx, mut fy) = (0., 0.);
+                for f in 0..far_v.len() {
+                    let x = far_x[f] - nx;
+                    let y = far_y[f] - ny;
+                    let l = (x * x + y * y).max(1.);
+                    let s = if l < max2 { far_v[f] / l } else { 0. };
+                    fx += x * s;
+                    fy += y * s;
+                }
+                for &(s, e) in &self.near {
+                    for j in s as usize..e as usize {
+                        if j == k {
+                            continue;
+                        }
+                        let mut x = self.px[j] - nx;
+                        let mut y = self.py[j] - ny;
+                        let mut l = x * x + y * y;
+                        if l >= max2 {
+                            continue;
+                        }
+                        if x == 0. {
+                            x = random.jiggle();
+                            l += x * x;
+                        }
+                        if y == 0. {
+                            y = random.jiggle();
+                            l += y * y;
+                        }
+                        if l < 1. {
+                            l = l.sqrt();
+                        }
+                        fx += x * strength / l;
+                        fy += y * strength / l;
+                    }
+                }
+                let i = self.order[k] as usize;
+                n.vx[i] += fx * alpha;
+                n.vy[i] += fy * alpha;
+            }
         }
     }
 }
@@ -718,6 +736,74 @@ mod tests {
             nodes.r[i] = 14.;
         }
         (nodes, (1..n as u32).map(|i| (i - 1, i)).collect())
+    }
+
+    /// A random tree of `n` nodes on the spiral: each node links to an earlier one.
+    fn random_tree(n: usize, seed: u32) -> (Nodes, Vec<(u32, u32)>) {
+        let (nodes, _) = chain(n);
+        let mut random = Lcg::new(seed);
+        let links = (1..n as u32).map(|i| (((random.next() * i as f64) as u32).min(i - 1), i)).collect();
+        (nodes, links)
+    }
+
+    /// How long a tick and each of its forces take on a 13,000-node tree (the size of VivaGraphJS's
+    /// "Languages of the world"). A measurement, not a check:
+    /// `cargo test --release tick_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tick_time() {
+        let n = 13_090;
+        let (mut nodes, links) = random_tree(n, 3);
+        let mut sim = Simulation::default();
+        sim.set_graph(n, &links, &[]);
+        let ticks = 30;
+        let time = |f: &mut dyn FnMut()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ticks {
+                f();
+            }
+            t.elapsed().as_secs_f64() * 1000. / ticks as f64
+        };
+        let tick = time(&mut || sim.tick(&mut nodes, 1));
+        let c = sim.config;
+        let mut random = Lcg::new(1);
+        let links_ms = time(&mut || sim.apply_links(&mut nodes));
+        let body = time(&mut || sim.many_body.apply(&mut nodes, c.charge, c.theta, c.charge_distance_max, 0.1, &mut random));
+        let collide = time(&mut || sim.collider.apply(&mut nodes, c.collide_padding, 0.7, &mut random));
+        println!("TICK {n} nodes: {tick:.2} ms · links {links_ms:.2} · many-body {body:.2} · collide {collide:.2}");
+    }
+
+    /// Barnes–Hut's many-body force against the exact sum over every pair, on a tree laid out part way:
+    /// the error over all nodes stays small.
+    #[test]
+    fn many_body_is_close_to_the_exact_force() {
+        let n = 3000;
+        let (mut nodes, links) = random_tree(n, 5);
+        let mut sim = Simulation::default();
+        sim.set_graph(n, &links, &[]);
+        sim.tick(&mut nodes, 40);
+        let strength = sim.config.charge;
+        let mut approx = nodes.clone();
+        approx.vx.fill(0.);
+        approx.vy.fill(0.);
+        ManyBody::default().apply(&mut approx, strength, 0.9, f64::INFINITY, 1., &mut Lcg::new(1));
+        let (mut err, mut norm) = (0., 0.);
+        for i in 0..n {
+            let (mut fx, mut fy) = (0., 0.);
+            for j in 0..n {
+                if i != j {
+                    let (x, y) = (nodes.x[j] - nodes.x[i], nodes.y[j] - nodes.y[i]);
+                    let l = (x * x + y * y).max(1.);
+                    fx += x * strength / l;
+                    fy += y * strength / l;
+                }
+            }
+            err += (approx.vx[i] - fx).powi(2) + (approx.vy[i] - fy).powi(2);
+            norm += fx * fx + fy * fy;
+        }
+        let rel = (err / norm).sqrt();
+        println!("many-body relative error {rel:.4}");
+        assert!(rel < 0.02, "relative error {rel}");
     }
 
     #[test]

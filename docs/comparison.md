@@ -166,6 +166,51 @@ What it shows:
   10 s and caps memory, and Chrome there was throttled 4×. So treat this as the same order of magnitude, not a
   ranking.
 
+### A real graph: Languages of the world
+
+VivaGraphJS 1.0's showcase lays out "Languages of the world" (Glottolog: 13,090 nodes, 12,661 links) in about
+5 s, drawing with WebGL in a browser. `perf/Languages.tsx` downloads the same file and times it with the Rust
+backend: the load, then the layout until it settles, with the frame rate.
+
+`perf/frame.test.ts` measures the same work headless, on a 13,090-node random tree. It reports the JS time of a
+whole settle, a layout step and a draw each frame, without the time the host then spends painting:
+
+| | Old Barnes–Hut | New Barnes–Hut |
+|---|---|---|
+| One Rust tick (`cargo test --release tick_time`) | 19.8 ms | 12.8 ms |
+| Settle, animated | 151 ticks, 120 frames, 8.9 s | 148 ticks, 53 frames, **4.6 s** |
+| Settle, reduced motion | 150 ticks, 4.4 s | 148 ticks, **3.0 s** |
+
+Loading takes another 1.2 s, including the start from graph distances (pivot MDS).
+
+What changed, starting from 21.0 s and 276 frames on the Windows host:
+
+- **Half the ticks.** A layout placed from graph distances only needs polishing. It now starts at alpha 0.5
+  and cools at 0.04 a tick, so it settles in about 150 ticks instead of 300. Before, the start was raised back
+  to alpha 1 by mistake.
+- **A third less time per tick.** The many-body force used to walk the quadtree once per node. Leaves now hold
+  up to 12 points, the tree is walked once per leaf, and every point in the leaf shares the result. The
+  far-body loop has no branches, so it vectorizes. Against the exact sum over every pair, the error fell from
+  1.2% to 0.6%.
+- **Several ticks a frame.** While the layout animates, each frame gets as much layout time as the rest of the
+  frame takes (8–40 ms), and stops before a tick would overrun that time.
+- **Cheaper drawing, 92 ms to 34 ms a frame.** Captions no longer test every node for collisions when only the
+  hubs are labeled, and the Rust painter's fast path for positions works again.
+
+On the Windows host, with reduced motion (Windows Server's default) and the window in front, it settled in
+9.6–9.9 s. The rest of that time is the host painting 25,000 paths for each progress frame. A window that isn't
+in front gets frames only every 170 ms or so, which stretched one run to 38 s. Host timings from this VM therefore
+vary with the window, and the headless numbers above are the ones to compare.
+
+### Memory per item
+
+`perf/memory.test.ts` measures what a stage holds: it allocates 1 MB blocks until NSH stops it. On the 180 × 180
+grid (96,840 nodes + links), the data costs about 165 bytes per item, and the engine adds about 1,400 bytes per
+item: about 1 KB per node and 1.6 KB per link. Dropping the engine doesn't give its memory back during the run,
+because QuickJS collects cycles only when the app is idle. So the peak during a load is what counts against the
+256 MB cap. To fit 479,200 nodes + links, items need to cost about 350 bytes: typed arrays instead of an object
+per node and link, and no reference cycles.
+
 The gallery (`nsh run example/Gallery.tsx`) also redoes VivaGraphJS's examples
 ([hello, groups, light, big, 3d, dynamic](https://github.com/anvaka/VivaGraphJS/tree/master/examples)) with
 generated graphs. The 3D cube becomes a 2D lattice, and "big" has 5,000 nodes rather than 20,000, because the
