@@ -113,6 +113,49 @@ Engines that can't run in NSH at all: **Cytoscape.js** fails to load, because it
 prototype. **ngraph.forcelayout** (behind VivaGraph and ngraph) generates its physics code with `new Function`,
 which NSH refuses outside development builds.
 
+## How large a graph it draws
+
+Andrei Kashcha's [list of JavaScript graph drawing libraries](https://anvaka.github.io/graph-drawing-libraries/)
+(November 2026) measures how large a graph each library's demo draws before the browser tab freezes. It uses
+square grids from 20 × 20 to 400 × 400, each about 1.5× the size of the one before, with size counted as nodes +
+links (1,160 to 479,200). A tab is frozen when it doesn't respond for 10 s. Chrome's CPU is throttled 4×.
+`perf/sizes.test.ts` runs the same grids through nsh-graph, with the TypeScript layout and with the Rust backend.
+
+NSH doesn't wait 10 s. It stops any single call into JS that runs past **2 s**. So a size counts as drawn here
+when each call the view makes stays under that limit: loading the data, one layout step (the worst of the first
+five, the hottest), and one frame drawn at fit zoom into a 1280 × 800 canvas. The machine is the same Windows
+Server VM, with no throttling. Each size was measured once.
+
+| Grid | Nodes + links | TS load | TS step | TS frame | Rust load | Rust step | Rust frame |
+|---|---|---|---|---|---|---|---|
+| 20 × 20 | 1,160 | 85 ms | 15 ms | 13 ms | 35 ms | 1 ms | 2 ms |
+| 30 × 30 | 2,640 | 110 ms | 29 ms | 12 ms | 81 ms | 2 ms | 4 ms |
+| 44 × 44 | 5,720 | 180 ms | 61 ms | 14 ms | 132 ms | 4 ms | 6 ms |
+| 66 × 66 | 12,936 | 172 ms | 139 ms | 33 ms | 237 ms | 9 ms | 15 ms |
+| 99 × 99 | 29,205 | 455 ms | 328 ms | 72 ms | 485 ms | 20 ms | 35 ms |
+| 121 × 121 | 43,681 | 670 ms | 522 ms | 111 ms | 712 ms | 34 ms | 51 ms |
+| 147 × 147 | 64,533 | 1,019 ms | 774 ms | 158 ms | 1,073 ms | 56 ms | 82 ms |
+| **180 × 180** | **96,840** | 1,573 ms | 1,234 ms | 243 ms | 1,681 ms | 82 ms | 119 ms |
+| 220 × 220 | 145,200 | **stopped** | | | **stopped** | | |
+
+What it shows:
+
+- **Both backends draw up to 96,840 nodes + links.** At 145,200, loading the data alone runs past 2 s and NSH
+  stops it. Loading is the limit for both backends, because building the view's model of the graph (indexes,
+  edge geometry, colors) runs in TypeScript even with the Rust backend. Spreading that work over several turns
+  of the event loop would move the limit up to wherever a single step or frame passes 2 s.
+- **Drawing it isn't the same as moving it.** With TypeScript, a step plus a frame stays under 100 ms (10 frames
+  a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 121 × 121 (43,681).
+- **Next to the browser libraries.** In his list, 96,840 sits between Alchemy (60K) and vis-network (140K),
+  ahead of ECharts (44K), Cytoscape.js and G6 (5.7K). It is behind the WebGL and GPU renderers (sigma.js,
+  cosmos.gl, echarts-gl, VivaGraphJS: 480K+, never froze). The rules differ, though: NSH allows 2 s rather than
+  10 s, and Chrome there was throttled 4×. So treat this as the same order of magnitude, not a ranking.
+
+The gallery (`nsh run example/Gallery.tsx`) also redoes VivaGraphJS's examples
+([hello, groups, light, big, 3d, dynamic](https://github.com/anvaka/VivaGraphJS/tree/master/examples)) with
+generated graphs. The 3D cube becomes a 2D lattice, and "big" has 5,000 nodes rather than 20,000, because the
+gallery runs the TypeScript layout.
+
 ## Where nsh-graph stands
 
 **Strengths.**

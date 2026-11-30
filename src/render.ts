@@ -62,7 +62,7 @@ const widthCache = new Map<string, number>();
 let tipBuffer = new Float64Array(0);
 
 function measure(cx: Ctx2D, font: string, text: string): number {
-  const key = font + "\u0000" + text;
+  const key = font + String.fromCharCode(0xe000) + text;
   let w = widthCache.get(key);
   if (w === undefined) {
     if (widthCache.size > 4000) widthCache.clear();
@@ -89,7 +89,7 @@ export function truncate(text: string, max = 28): string {
 }
 
 function truncateLine(text: string, max: number): string {
-  const line = text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  const line = text.replace(/\p{Cc}+/gu, " ").trim();
   if (line.length <= max) return line;
   const chars = Array.from(line);
   if (chars.length <= max) return line;

@@ -1,7 +1,21 @@
-// Every dataset in ./datasets, to try the view against real and awkward data: `nsh run example/Gallery.tsx`.
-import { mount, signal, Text, View } from "nsh";
-import { GraphLegend, GraphView, createGraphController, type ColorBy, type LayoutKind } from "nsh-graph";
-import { datasets } from "./datasets";
+// Every dataset in ./datasets, to try the view against real and awkward data, and VivaGraphJS's examples
+// redone with nsh-graph: `nsh run example/Gallery.tsx`.
+import { colorScheme, effect, mount, setColorScheme, signal, Text, View } from "nsh";
+import { GraphLegend, GraphView, createGraphController, mergeGraphData, type ColorBy, type LayoutKind, type Selection } from "nsh-graph";
+import { datasets, type Dataset } from "./datasets";
+import { hello, lattice, preferential, seedling, sprout, teams } from "./vivagraph";
+
+type Entry = Dataset & { grow?: boolean };
+
+/** VivaGraphJS's examples (hello, groups, big, 3d, dynamic); light.html is the "dark" chip. */
+const vivaExamples: Entry[] = [
+  { id: "viva-hello", name: "Hello (4)", data: hello },
+  { id: "viva-groups", name: "Teams (6 × 240)", data: () => teams() },
+  { id: "viva-big", name: "Big (5000)", data: () => preferential(5000) },
+  { id: "viva-lattice", name: "Lattice (30 × 30)", data: () => lattice(30) },
+  { id: "viva-dynamic", name: "Dynamic (tap to grow)", data: seedling, grow: true },
+];
+const all: Entry[] = [...datasets, ...vivaExamples];
 
 function Chip(props: { label: string; active: boolean; onPress: () => void; testID: string }) {
   return (
@@ -18,21 +32,39 @@ function Chip(props: { label: string; active: boolean; onPress: () => void; test
 
 function Gallery() {
   const graph = createGraphController();
-  const current = signal(datasets[0]);
+  const current = signal<Entry>(datasets[0]);
   const data = signal(datasets[0].data());
   const layout = signal<LayoutKind>("force");
   const colorBy = signal<ColorBy>("category");
   const hulls = signal(false);
   const edgeLabels = signal(false);
   const arrows = signal(true);
+  // How long the layout took to settle after a dataset was picked, like big.html's "settled" stat.
+  let started = Date.now();
+  const settledIn = signal<number | null>(null);
+  effect(() => {
+    if (graph.settling()) settledIn.set(null);
+    else if (settledIn() === null) settledIn.set(Date.now() - started);
+  });
 
   const pick = (id: string) => {
-    const ds = datasets.find((d) => d.id === id)!;
+    const ds = all.find((d) => d.id === id)!;
     current.set(ds);
+    started = Date.now();
     data.set(ds.data());
     colorBy.set(ds.id === "miserables" ? "group" : "category");
-    // The karate club and Les Misérables are undirected.
-    arrows.set(ds.id !== "karate" && ds.id !== "miserables");
+    // The karate club, Les Misérables and VivaGraph's examples are undirected.
+    arrows.set(ds.id !== "karate" && ds.id !== "miserables" && !ds.id.startsWith("viva-"));
+  };
+
+  // dynamic.html: tapping a node adds three linked to it. The selection is then cleared, so the same node
+  // can be tapped again.
+  const grow = (sel: Selection) => {
+    if (!current().grow || sel?.kind !== "node") return;
+    const from = sel.node.id;
+    started = Date.now();
+    data.update((d) => mergeGraphData(d, sprout(from, d.nodes.length)));
+    graph.clearSelection();
   };
 
   return (
@@ -44,6 +76,18 @@ function Gallery() {
           </Each>
         </View>
         <View class="flex-row flex-wrap items-center gap-1">
+          <Text class="text-xs text-muted-foreground">VivaGraphJS examples:</Text>
+          <Each of={vivaExamples}>
+            {(ds) => <Chip label={ds().name} active={current().id === ds().id} onPress={() => pick(ds().id)} testID={`ds-${ds().id}`} />}
+          </Each>
+          <Chip
+            label="dark"
+            active={colorScheme() === "dark"}
+            onPress={() => setColorScheme(colorScheme() === "dark" ? "light" : "dark")}
+            testID="dark"
+          />
+        </View>
+        <View class="flex-row flex-wrap items-center gap-1">
           <Each of={["force", "hierarchical", "circular", "grid"] as LayoutKind[]}>
             {(l) => <Chip label={l()} active={layout() === l()} onPress={() => layout.set(l())} testID={`layout-${l()}`} />}
           </Each>
@@ -53,7 +97,8 @@ function Gallery() {
           <Chip label="arrows" active={arrows()} onPress={() => arrows.update((v) => !v)} testID="arrows" />
           <Chip label="fit" active={false} onPress={() => graph.fit()} testID="fit" />
           <Text class="text-xs text-muted-foreground" testID="stats">
-            {`${data().nodes.length} nodes · ${data().edges.length} edges · ${Math.round(graph.zoom() * 100)}%${graph.settling() ? " · settling" : ""}`}
+            {`${data().nodes.length} nodes · ${data().edges.length} edges · ${Math.round(graph.zoom() * 100)}%` +
+              (graph.settling() ? " · settling" : settledIn() !== null ? ` · settled in ${(settledIn()! / 1000).toFixed(1)} s` : "")}
           </Text>
         </View>
         <GraphLegend controller={graph} />
@@ -68,6 +113,7 @@ function Gallery() {
           groupHulls={hulls()}
           edgeLabels={edgeLabels()}
           arrows={arrows()}
+          onSelectionChange={grow}
           style={{ flex: 1 }}
         />
         {/* Always in reach on the canvas, as in the demo: one wheel turn or drag can leave the graph off screen. */}

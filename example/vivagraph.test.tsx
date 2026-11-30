@@ -1,0 +1,56 @@
+import { expect, open, test } from "nsh/test";
+import type { GraphData } from "nsh-graph";
+import { hello, lattice, preferential, seedling, sprout, teams } from "./vivagraph";
+
+/** Every edge joins two nodes that exist, and ids are unique. */
+function wellFormed(d: GraphData) {
+  const ids = new Set(d.nodes.map((n) => n.id));
+  expect(ids.size).toBe(d.nodes.length);
+  for (const e of d.edges) {
+    expect(ids.has(e.from)).toBe(true);
+    expect(ids.has(e.to)).toBe(true);
+  }
+}
+
+test("the generated graphs are well formed and the sizes VivaGraph's examples use", () => {
+  for (const d of [hello(), teams(), preferential(5000), lattice(30), seedling()]) wellFormed(d);
+  wellFormed({ nodes: [...seedling().nodes, ...sprout("g0", 1).nodes], edges: sprout("g0", 1).edges });
+  expect(hello().nodes.length).toBe(4);
+  const t = teams();
+  expect(t.nodes.length).toBe(6 * 240);
+  expect(new Set(t.nodes.map((n) => n.group)).size).toBe(6);
+  const big = preferential(5000);
+  expect(big.edges.length).toBe(4999);
+  expect(preferential(5000)).toEqual(big); // seeded
+  const l = lattice(30);
+  expect(l.nodes.length).toBe(900);
+  expect(l.edges.length).toBe(2 * 30 * 29);
+});
+
+test("the gallery shows each VivaGraph example, switches to dark, and grows the dynamic graph on a tap", async () => {
+  const app = await open("./Gallery.tsx", { width: 1200, height: 800 });
+  await app.waitFor("id:graph");
+  const stats = () => app.texts().find((t) => / nodes · /.test(t)) ?? "";
+  for (const id of ["viva-hello", "viva-groups", "viva-lattice"]) {
+    await app.press(`id:ds-${id}`);
+    await app.wait(300);
+    expect(app.shows("id:graph")).toBe(true);
+  }
+  await app.press("id:ds-viva-groups");
+  await app.wait(200);
+  expect(stats()).toMatch(/^1440 nodes/);
+  expect(app.texts()).toContain("Design");
+
+  await app.press("id:dark");
+  await app.wait(100);
+  expect(app.shows("id:graph")).toBe(true);
+  await app.press("id:dark");
+
+  await app.press("id:ds-viva-dynamic");
+  await app.wait(300);
+  expect(stats()).toMatch(/^1 nodes/);
+  // The only node sits at the middle of the view: tap it.
+  await app.drag("id:graph", {}); // a tap on the middle
+  await app.wait(300);
+  expect(stats()).toMatch(/^4 nodes · 3 edges/);
+}, 60_000);

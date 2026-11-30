@@ -54,7 +54,7 @@ test("the gallery has a Reset view button over the graph that fits it, as the to
   const app = await open("./Gallery.tsx", { width: 1100, height: 760 });
   await app.press("id:layout-grid");
   await app.wait(800);
-  const zoom = () => (app.texts().find((t) => t.includes(" nodes · ")) ?? "").replace(/ · settling$/, "");
+  const zoom = () => (app.texts().find((t) => t.includes(" nodes · ")) ?? "").replace(/ · (settling|settled in .*)$/, "");
   const fitted = zoom();
   await app.drag("id:graph", { x: 300, y: 200 });
   await app.press("id:reset-view");
