@@ -123,6 +123,7 @@ interface GraphEdge<T> { id?: string; from: string; to: string; caption?: string
 | `arrows` / `edgeLabels` / `groupHulls` / `stickyDrag` | `true` / `false` / `false` / `false` | |
 | `multiSelect` | `true` | Shift/Ctrl/⌘-click, Shift-drag box, Shift + arrows, Ctrl/⌘ + A. `false`: one item at a time. |
 | `minZoom` / `maxZoom` | `0.05` / `6` | |
+| `reduceMotion` | the system setting | `true`: settle without animating, showing progress twice a second. |
 | `colors` | theme | `background`, `text`, `surface`, `edge`, `edgeHighlight`, `edgeText`, `selection`, `palette`, `other`. |
 | `fontFamily` | `"system-ui"` | |
 | `onSelectionChange(selection)` | | `{ kind: "node", node, nodes }` (`node` is the one selected last, `nodes` all of them), `{ kind: "edge", edge }`, `{ kind: "group", group }` (a super node), `{ kind: "bundle", edges }` or `null`. |

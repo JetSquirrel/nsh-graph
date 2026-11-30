@@ -182,7 +182,9 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   cx.lineCap = "round";
   cx.lineJoin = "round";
   const px = 1 / k; // one screen point, in graph units
-  const minR = MIN_NODE_PX * px;
+  // Rounded up to steps of about 19%, so it changes only now and then as the view zooms: when it changes, the
+  // painter needs every radius again, instead of reusing the layout's positions as they are.
+  const minR = Math.pow(2, Math.ceil(Math.log2(MIN_NODE_PX * px) * 4) / 4);
   // The decimals the Rust painter writes coordinates with: fewer when zoomed out, where they cannot be
   // seen (rounding moves a point 0.05 screen points at most, up to 10× zoom), for shorter paths to parse.
   const decimals = k <= 0.1 ? 0 : k <= 1 ? 1 : 2;
@@ -486,7 +488,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   cx.globalAlpha = 1;
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    if (!selNodes.has(i) && i !== hoverNode && n.fx === null) continue;
+    if (n.fx === null && i !== hoverNode && (selNodes.size === 0 || !selNodes.has(i))) continue;
     if (inView[i] === 0) continue;
     if (selNodes.has(i)) {
       cx.beginPath();
@@ -555,7 +557,18 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   const anyCaption = options.labelMode !== "never" && (!auto || emphasizedAny || maxR * k >= 9 || hasHubs);
   // Edge bundles are captioned with their count even without edgeLabels.
   const edgeText = options.edgeLabels || engine.bundleCount > 0;
-  if (anyCaption || edgeText) {
+  // Seen whole, with nothing emphasized and no edge text, the only captions are hubs: look at those alone, not at
+  // every node (11 ms a frame at 13,000 nodes on QuickJS).
+  const hubsOnly = auto && anyCaption && !edgeText && !emphasizedAny && maxR * k < 9;
+  if (hubsOnly) {
+    for (const i of engine.hubIndices) {
+      if (inView[i] === 0) continue;
+      const priority = nodes[i].r;
+      const group = byPriority.get(priority);
+      if (group) group.push(i);
+      else byPriority.set(priority, [i]);
+    }
+  } else if (anyCaption || edgeText) {
     for (let i = 0; i < nodes.length; i++) {
       if (inView[i] === 0) continue;
       onScreen.push(i);
@@ -573,10 +586,19 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   // More captions than this cannot be read anyway; the busiest nodes keep theirs.
   if (auto && order.length > 300) order.length = 300;
   const occupied = new RectGrid(48);
-  if (auto && (order.length > 0 || edgeText)) {
-    // Nodes are obstacles (a little smaller than drawn, so captions may graze them).
+  // Nodes are obstacles only to captions that must not cover them: edge labels, and node captions other than
+  // hubs seen from afar (those may sit over small nodes). On a big graph seen whole there are none, which saves
+  // adding every node on screen to the grid each frame (60 ms a frame at 13,000 nodes on QuickJS).
+  let blocked = edgeText;
+  for (const i of order) {
+    if (blocked) break;
+    if (nodes[i].r * k >= 9 || emphasized(i)) blocked = true;
+  }
+  if (auto && blocked) {
+    // A little smaller than drawn, so captions may graze them; specks are left out.
     for (const i of onScreen) {
       const r = nodes[i].r * k * 0.85;
+      if (r < 1.5) continue;
       const x = nodes[i].x * k + tx;
       const y = nodes[i].y * k + ty;
       occupied.add({ x0: x - r, y0: y - r, x1: x + r, y1: y + r, owner: i, node: true });
