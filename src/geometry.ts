@@ -7,6 +7,11 @@ export interface Pt {
   y: number;
 }
 
+/** An edge's stroke width: its own when it is a positive number, else the default. */
+export function strokeWidth(width: number | undefined): number {
+  return width !== undefined && Number.isFinite(width) && width > 0 ? width : 1.5;
+}
+
 /**
  * The drawn shape of an edge, in graph coordinates: a straight segment (`c` null) or a quadratic curve
  * through control point `c`, trimmed to the two node circles. A self loop is a cubic curve (`c1`, `c2`).

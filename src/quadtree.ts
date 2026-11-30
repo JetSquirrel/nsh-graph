@@ -64,27 +64,43 @@ export class ManyBody {
     }
     const cap = n * 6 + 64;
     if (this.cap < cap) {
-      this.cap = cap * 2;
-      const c = this.cap;
-      this.x0 = new Float64Array(c);
-      this.y0 = new Float64Array(c);
-      this.half = new Float64Array(c);
-      this.mx = new Float64Array(c);
-      this.my = new Float64Array(c);
-      this.size2 = new Float64Array(c);
-      this.value = new Float64Array(c);
-      this.cx = new Float64Array(c);
-      this.cy = new Float64Array(c);
-      this.kids = new Int32Array(c * 4);
-      this.head = new Int32Array(c);
-      this.depth = new Int32Array(c);
-      this.item = new Int32Array(c);
-      this.down = new Int32Array(c);
-      this.skip = new Int32Array(c);
+      this.growQuads(cap * 2, false);
     }
   }
 
+  private growQuads(minCap: number, preserve: boolean) {
+    let c = this.cap > 0 ? this.cap : 64;
+    while (c < minCap) c *= 2;
+    const growF64 = (a: Float64Array, len: number) => {
+      const b = new Float64Array(len);
+      if (preserve) b.set(a);
+      return b;
+    };
+    const growI32 = (a: Int32Array, len: number) => {
+      const b = new Int32Array(len);
+      if (preserve) b.set(a);
+      return b;
+    };
+    this.cap = c;
+    this.x0 = growF64(this.x0, c);
+    this.y0 = growF64(this.y0, c);
+    this.half = growF64(this.half, c);
+    this.mx = growF64(this.mx, c);
+    this.my = growF64(this.my, c);
+    this.size2 = growF64(this.size2, c);
+    this.value = growF64(this.value, c);
+    this.cx = growF64(this.cx, c);
+    this.cy = growF64(this.cy, c);
+    this.kids = growI32(this.kids, c * 4);
+    this.head = growI32(this.head, c);
+    this.depth = growI32(this.depth, c);
+    this.item = growI32(this.item, c);
+    this.down = growI32(this.down, c);
+    this.skip = growI32(this.skip, c);
+  }
+
   private newQuad(x0: number, y0: number, size: number, depth: number): number {
+    if (this.count >= this.cap) this.growQuads(this.count + 1, true);
     const q = this.count++;
     const h = size / 2;
     this.x0[q] = x0;
@@ -123,12 +139,14 @@ export class ManyBody {
   private build(nodes: SimNode[]) {
     var n = nodes.length, px = this.px, py = this.py, next = this.next;
     var mx = this.mx, my = this.my, kids = this.kids, head = this.head, depth = this.depth, cap = this.cap;
-    var i = 0, q = 0, c = 0, slot = 0, first = 0, x = 0, y = 0, node: SimNode;
+    var i = 0, q = 0, c = 0, slot = 0, first = 0, x = 0, y = 0, span = 0, node: SimNode;
     var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (i = 0; i < n; i++) {
       node = nodes[i];
       x = node.x;
       y = node.y;
+      if (x - x !== 0) x = 0;
+      if (y - y !== 0) y = 0;
       px[i] = x;
       py[i] = y;
       if (x < x0) x0 = x;
@@ -136,8 +154,14 @@ export class ManyBody {
       if (x > x1) x1 = x;
       if (y > y1) y1 = y;
     }
+    span = Math.max(x1 - x0, y1 - y0, 1);
+    if (span - span !== 0) {
+      x0 = 0;
+      y0 = 0;
+      span = 1;
+    }
     this.count = 0;
-    this.newQuad(x0, y0, Math.max(x1 - x0, y1 - y0, 1) * 1.0001, 0);
+    this.newQuad(x0, y0, span * 1.0001, 0);
     for (i = 0; i < n; i++) {
       x = px[i];
       y = py[i];
@@ -148,7 +172,19 @@ export class ManyBody {
           // Down into the child (x, y) falls in, made if missing.
           slot = q * 4 + (y >= my[q] ? 2 : 0) + (x >= mx[q] ? 1 : 0);
           c = kids[slot];
-          q = c < 0 ? this.newChild(q, slot) : c;
+          if (c < 0) {
+            q = this.newChild(q, slot);
+            if (this.cap !== cap) {
+              cap = this.cap;
+              mx = this.mx;
+              my = this.my;
+              kids = this.kids;
+              head = this.head;
+              depth = this.depth;
+            }
+          } else {
+            q = c;
+          }
           continue;
         }
         if (first < 0) {
@@ -156,15 +192,24 @@ export class ManyBody {
           next[i] = -1;
           break;
         }
-        // Coincident, too deep, or out of room: share the leaf.
-        if ((px[first] === x && py[first] === y) || depth[q] >= MAX_DEPTH || this.count + 4 > cap) {
+        // Coincident or too deep: share the leaf.
+        if ((px[first] === x && py[first] === y) || depth[q] >= MAX_DEPTH) {
           next[i] = first;
           head[q] = i;
           break;
         }
         // Split: the leaf's points (all at one place) move down into one child, then try again.
         head[q] = INNER;
-        head[this.newChild(q, q * 4 + (py[first] >= my[q] ? 2 : 0) + (px[first] >= mx[q] ? 1 : 0))] = first;
+        c = this.newChild(q, q * 4 + (py[first] >= my[q] ? 2 : 0) + (px[first] >= mx[q] ? 1 : 0));
+        if (this.cap !== cap) {
+          cap = this.cap;
+          mx = this.mx;
+          my = this.my;
+          kids = this.kids;
+          head = this.head;
+          depth = this.depth;
+        }
+        head[c] = first;
       }
     }
   }
@@ -280,7 +325,7 @@ export class ManyBody {
           if (p === i || l >= max2) continue;
           if (x === 0) { x = jiggle(); l += x * x; }
           if (y === 0) { y = jiggle(); l += y * y; }
-          if (l < 1) l = sqrt(l);
+          if (l < 1) l = sqrt(l) || 1e-6;
           fx += (x * strength) / l;
           fy += (y * strength) / l;
           continue;
@@ -293,7 +338,7 @@ export class ManyBody {
           if (l >= max2) continue;
           if (x === 0) { x = jiggle(); l += x * x; }
           if (y === 0) { y = jiggle(); l += y * y; }
-          if (l < 1) l = sqrt(l);
+          if (l < 1) l = sqrt(l) || 1e-6;
           fx += (x * strength) / l;
           fy += (y * strength) / l;
         }
@@ -342,6 +387,7 @@ export class Collider {
     var node: SimNode, a: SimNode | null;
     for (i = 0; i < n; i++) {
       r = nodes[i].r;
+      if (r - r !== 0 || r < 0) r = 0;
       R[i] = r;
       if (r > maxR) maxR = r;
     }
@@ -350,6 +396,8 @@ export class Collider {
       node = nodes[i];
       x = node.x + node.vx;
       y = node.y + node.vy;
+      if (x - x !== 0) x = 0;
+      if (y - y !== 0) y = 0;
       X[i] = x;
       Y[i] = y;
       cxi = floor(x / cell);
@@ -386,10 +434,10 @@ export class Collider {
             if (l >= r * r) continue;
             if (x === 0) { x = jiggle(); l += x * x; }
             if (y === 0) { y = jiggle(); l += y * y; }
-            l = sqrt(l);
+            l = sqrt(l) || 1e-6;
             l = ((r - l) / l) * strength;
             r2b = rb * rb;
-            wa = r2b / (r2a + r2b);
+            wa = r2a + r2b > 0 ? r2b / (r2a + r2b) : 0.5;
             x *= l;
             y *= l;
             if (a === null) a = nodes[i];

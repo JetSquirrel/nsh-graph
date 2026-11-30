@@ -170,38 +170,69 @@ impl PathData<'_> {
 
 /// Whether the edge between (s, rs) and (t, rt) may reach into `v` (`edgeMayTouch` in the engine).
 fn may_touch(v: &Rect, s: Pt, rs: f64, t: Pt, rt: f64, e: &Edge) -> bool {
-    let pad = rs.max(rt) + if e.self_loop { rs * 3.2 + 18. } else { e.bend.abs() * 2. };
-    !(s.x.max(t.x) + pad < v.x0 || s.x.min(t.x) - pad > v.x1 || s.y.max(t.y) + pad < v.y0 || s.y.min(t.y) - pad > v.y1)
+    if !s.x.is_finite() || !s.y.is_finite() || !t.x.is_finite() || !t.y.is_finite() {
+        return false;
+    }
+    let rs = if rs.is_finite() && rs > 0. { rs } else { 0. };
+    let rt = if rt.is_finite() && rt > 0. { rt } else { 0. };
+    let bend = if e.bend.is_finite() { e.bend } else { 0. };
+    let pad = rs.max(rt) + if e.self_loop { rs * 3.2 + 18. } else { bend.abs() * 2. };
+    s.x.max(t.x) + pad >= v.x0
+        && s.x.min(t.x) - pad <= v.x1
+        && s.y.max(t.y) + pad >= v.y0
+        && s.y.min(t.y) - pad <= v.y1
 }
 
-/// Traces the edges into one batch per state: `states[i]` is 0 (dimmed), 1 (normal) or 2 (highlighted),
-/// anything else leaves edge i out (the TypeScript draws those, with their own color or width).
-/// `x`, `y`, `r` are the nodes' centers and radii.
-pub fn trace_edges(edges: &[Edge], states: &[u8], x: &[f64], y: &[f64], r: &[f64], style: &EdgeStyle) -> [EdgeBatch; 3] {
-    let mut out: [EdgeBatch; 3] = Default::default();
-    let n = x.len();
+/// Traces the edges into `batches` batches: `keys[i]` names edge i's batch (`0..batches`), anything
+/// else (such as `255`) leaves edge i out. `caps` optionally pre-sizes each batch's `(lines, arrows)`
+/// strings from the previous frame.
+pub fn trace_edge_batches_with_caps(
+    edges: &[Edge],
+    keys: &[u8],
+    batches: usize,
+    x: &[f64],
+    y: &[f64],
+    r: &[f64],
+    style: &EdgeStyle,
+    caps: &[(usize, usize)],
+) -> Vec<EdgeBatch> {
+    let mut out: Vec<EdgeBatch> = (0..batches)
+        .map(|b| {
+            let (lc, ac) = caps.get(b).copied().unwrap_or((0, 0));
+            EdgeBatch { lines: String::with_capacity(lc), arrows: String::with_capacity(ac) }
+        })
+        .collect();
+    if batches == 0 {
+        return out;
+    }
+    let n = x.len().min(y.len()).min(r.len());
     let spread = 0.42f64;
+    let arrows = style.arrows && style.arrow_len.is_finite() && style.arrow_len >= 0.;
     for (i, e) in edges.iter().enumerate() {
-        let state = states.get(i).copied().unwrap_or(255);
-        if state > 2 {
+        let batch_idx = keys.get(i).copied().unwrap_or(u8::MAX) as usize;
+        if batch_idx >= batches {
             continue;
         }
         let (si, ti) = (e.source as usize, e.target as usize);
         if si >= n || ti >= n {
             continue;
         }
-        let (s, t) = (pt(x[si], y[si]), pt(x[ti], y[ti]));
-        if !may_touch(&style.view, s, r[si], t, r[ti], e) {
+        let (rs, rt) = (r[si], r[ti]);
+        if !rs.is_finite() || !rt.is_finite() || !e.bend.is_finite() {
             continue;
         }
-        let batch = &mut out[state as usize];
+        let (s, t) = (pt(x[si], y[si]), pt(x[ti], y[ti]));
+        if !may_touch(&style.view, s, rs, t, rt, e) {
+            continue;
+        }
+        let batch = &mut out[batch_idx];
         let mut lines = PathData { s: &mut batch.lines, decimals: style.decimals };
-        let shape = edge_shape(s, r[si], t, r[ti], e.bend, e.self_loop, e.loop_index);
+        let shape = edge_shape(s, rs.max(0.), t, rt.max(0.), e.bend, e.self_loop, e.loop_index);
         let (b, end_angle) = match shape {
             Shape::Line { a, b, end_angle } => {
                 // Stop the line under the arrow head, so its butt does not poke through the tip.
                 let (mut bx, mut by) = (b.x, b.y);
-                if style.arrows {
+                if arrows {
                     let back = style.arrow_len * 0.7;
                     bx -= end_angle.cos() * back;
                     by -= end_angle.sin() * back;
@@ -221,7 +252,7 @@ pub fn trace_edges(edges: &[Edge], states: &[u8], x: &[f64], y: &[f64], r: &[f64
                 (b, end_angle)
             }
         };
-        if style.arrows {
+        if arrows {
             let len = style.arrow_len;
             let mut heads = PathData { s: &mut batch.arrows, decimals: style.decimals };
             heads.cmd('M', &[b.x, b.y]);
@@ -233,22 +264,62 @@ pub fn trace_edges(edges: &[Edge], states: &[u8], x: &[f64], y: &[f64], r: &[f64
     out
 }
 
-/// Traces the nodes as circles, one path per batch: `keys[i]` names node i's batch (its color and
-/// dimming, as the TypeScript numbered them), `u32::MAX` leaves it out. Off-screen nodes are left out.
-/// Coordinates get `decimals` decimals at most.
-pub fn trace_nodes(keys: &[u32], batches: usize, x: &[f64], y: &[f64], r: &[f64], view: &Rect, decimals: u32) -> Vec<String> {
-    let mut out = vec![String::new(); batches];
+/// Traces the edges into `batches` batches (see `trace_edge_batches_with_caps`).
+pub fn trace_edge_batches(
+    edges: &[Edge],
+    keys: &[u8],
+    batches: usize,
+    x: &[f64],
+    y: &[f64],
+    r: &[f64],
+    style: &EdgeStyle,
+) -> Vec<EdgeBatch> {
+    trace_edge_batches_with_caps(edges, keys, batches, x, y, r, style, &[])
+}
+
+/// Traces the edges into one batch per state: `states[i]` is 0 (dimmed), 1 (normal) or 2 (highlighted),
+/// anything else leaves edge i out (the TypeScript draws those, with their own color or width).
+/// `x`, `y`, `r` are the nodes' centers and radii.
+pub fn trace_edges(edges: &[Edge], states: &[u8], x: &[f64], y: &[f64], r: &[f64], style: &EdgeStyle) -> [EdgeBatch; 3] {
+    trace_edge_batches(edges, states, 3, x, y, r, style).try_into().unwrap()
+}
+
+/// Traces the nodes as circles, one path per batch, reading batch keys from `keys` without an
+/// intermediate `Vec<u32>`. `caps` optionally pre-sizes each batch's string from the previous frame.
+pub fn trace_nodes_iter<I>(
+    keys: I,
+    batches: usize,
+    x: &[f64],
+    y: &[f64],
+    r: &[f64],
+    view: &Rect,
+    decimals: u32,
+    caps: &[usize],
+) -> Vec<String>
+where
+    I: Iterator<Item = u32>,
+{
+    let mut out: Vec<String> = (0..batches)
+        .map(|b| String::with_capacity(caps.get(b).copied().unwrap_or(0)))
+        .collect();
+    if batches == 0 {
+        return out;
+    }
+    let n = x.len().min(y.len()).min(r.len());
     let (mut bx0, mut bx1, mut by, mut br) = ([0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]);
-    for i in 0..x.len().min(keys.len()) {
-        let k = keys[i] as usize;
+    for (i, key) in keys.take(n).enumerate() {
+        let k = key as usize;
         if k >= batches {
             continue;
         }
-        let (cx, cy) = (x[i], y[i]);
-        if cx < view.x0 || cx > view.x1 || cy < view.y0 || cy > view.y1 {
+        let (cx, cy, rr) = (x[i], y[i], r[i]);
+        if !cx.is_finite() || !cy.is_finite() || !rr.is_finite() {
             continue;
         }
-        let rr = r[i].max(0.);
+        if !(cx >= view.x0 && cx <= view.x1 && cy >= view.y0 && cy <= view.y1) {
+            continue;
+        }
+        let rr = rr.max(0.);
         // Each number once, though the circle names most of them twice.
         let (x0, x1) = (fixed(cx + rr, decimals, &mut bx0), fixed(cx - rr, decimals, &mut bx1));
         let (yy, rs) = (fixed(cy, decimals, &mut by), fixed(rr, decimals, &mut br));
@@ -269,6 +340,13 @@ pub fn trace_nodes(keys: &[u32], batches: usize, x: &[f64], y: &[f64], r: &[f64]
         s.push('Z');
     }
     out
+}
+
+/// Traces the nodes as circles, one path per batch: `keys[i]` names node i's batch (its color and
+/// dimming, as the TypeScript numbered them), `u32::MAX` leaves it out. Off-screen nodes are left out.
+/// Coordinates get `decimals` decimals at most.
+pub fn trace_nodes(keys: &[u32], batches: usize, x: &[f64], y: &[f64], r: &[f64], view: &Rect, decimals: u32) -> Vec<String> {
+    trace_nodes_iter(keys.iter().copied(), batches, x, y, r, view, decimals, &[])
 }
 
 #[cfg(test)]
@@ -384,5 +462,55 @@ mod tests {
             Shape::Cubic { a, b, .. } => assert!(a.y < 0. && b.y < 0.),
             s => panic!("{s:?}"),
         }
+    }
+
+    #[test]
+    fn nan_and_infinite_coordinates_are_culled_not_drawn_at_origin() {
+        let view = Rect { x0: -100., y0: -100., x1: 100., y1: 100. };
+        let edges = [
+            Edge { source: 0, target: 1, ..Edge::default() },
+            Edge { source: 1, target: 2, ..Edge::default() },
+            Edge { source: 2, target: 3, bend: f64::NAN, ..Edge::default() },
+        ];
+        let x = [f64::NAN, 10., f64::INFINITY, 20.];
+        let y = [0., 10., 10., 20.];
+        let r = [5., 5., 5., 5.];
+        let out = trace_edges(&edges, &[1, 1, 1], &x, &y, &r, &EdgeStyle { view, arrows: true, arrow_len: 8., decimals: 2 });
+        assert!(out.iter().all(|b| b.lines.is_empty() && b.arrows.is_empty()), "unexpected paths: {out:?}");
+
+        let nodes = trace_nodes(&[0, 0, 0, 0], 1, &x, &y, &[5., 5., 5., f64::NAN], &view, 2);
+        // Only node 1 is finite and in view; nodes 0 (NaN x), 2 (Inf x), 3 (NaN r) are skipped.
+        assert_eq!(nodes[0].matches('Z').count(), 1, "got {}", nodes[0]);
+        assert!(!nodes[0].contains("M5 0"), "phantom circle at origin: {}", nodes[0]);
+    }
+
+    #[test]
+    fn trace_edge_batches_splits_arbitrary_batches_and_skips_sentinel() {
+        let edges = [
+            Edge { source: 0, target: 1, ..Edge::default() },
+            Edge { source: 1, target: 2, ..Edge::default() },
+            Edge { source: 2, target: 0, bend: 12., ..Edge::default() },
+            Edge { source: 0, target: 0, self_loop: true, ..Edge::default() },
+            Edge { source: 1, target: 0, ..Edge::default() },
+        ];
+        let x = [0., 100., 50.];
+        let y = [0., 0., 80.];
+        let r = [10., 10., 10.];
+        let style = EdgeStyle { view: VIEW, arrows: true, arrow_len: 8., decimals: 2 };
+        let batches = trace_edge_batches(&edges, &[0, 3, 4, 255, 5], 5, &x, &y, &r, &style);
+        assert_eq!(batches.len(), 5);
+        assert_eq!(batches[0].lines.matches('M').count(), 1);
+        assert_eq!(batches[0].arrows.matches('Z').count(), 1);
+        assert!(batches[1].lines.is_empty() && batches[1].arrows.is_empty());
+        assert!(batches[2].lines.is_empty() && batches[2].arrows.is_empty());
+        assert_eq!(batches[3].lines.matches('M').count(), 1);
+        assert!(batches[4].lines.contains('Q'));
+        // Edges with key 255 or key == batches (5) are skipped.
+        assert_eq!(batches.iter().map(|b| b.lines.matches('M').count()).sum::<usize>(), 3);
+
+        // Matches trace_edges for 3 batches.
+        let legacy = trace_edges(&edges, &[0, 1, 2, 255, 3], &x, &y, &r, &style);
+        let generic = trace_edge_batches(&edges, &[0, 1, 2, 255, 3], 3, &x, &y, &r, &style);
+        assert_eq!(generic.as_slice(), legacy.as_slice());
     }
 }

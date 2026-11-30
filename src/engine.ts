@@ -3,18 +3,32 @@
  * layouts, the viewport (pan and zoom), hit testing, hover, selection, dragging and pinning.
  * `GraphView` connects it to a canvas and input; it can also be driven and tested on its own.
  */
-import { edgeDistance, edgeShape, type EdgeShape, type Pt } from "./geometry";
-import { nativeBackend, type NativeGraphPainter } from "./native";
+import { edgeDistance, edgeShape, strokeWidth, type EdgeShape, type Pt } from "./geometry";
+import {
+  SEP,
+  applyExpandTravel,
+  bundleId,
+  centroid,
+  collectGroupMembers,
+  groupIdsOf,
+  projectDrawnGraphSteps,
+  superId as groupSuperId,
+  type StagedDrawnNode,
+  type StagedModelNode,
+  type StagedProjection,
+} from "./groups";
 import { circularLayout, gridLayout, hierarchicalLayout, type LayoutNode, type Positions } from "./layouts";
+import { nativeBackend, type NativeBackend, type NativeGraphPainter } from "./native";
 import { OTHER, SlotAssigner, naturalCompare } from "./palette";
-import { strokeWidth } from "./render";
 import { ForceSimulation, lcg, phyllotaxis, type SimNode } from "./simulation";
 import type {
   ColorBy,
   ForceConfig,
+  GraphBounds,
   GraphData,
-  GraphGroup,
+  GraphDataInput,
   GraphEdge,
+  GraphGroup,
   GraphNode,
   HierarchicalConfig,
   HitTarget,
@@ -23,12 +37,13 @@ import type {
   NodeSizing,
   ResolvedEdge,
   Selection,
+  SelectionTarget,
 } from "./types";
 
-export interface EngineNode extends SimNode {
+export interface EngineNode<N = unknown> extends SimNode {
   id: string;
   index: number;
-  node: GraphNode;
+  node: GraphNode<N>;
   degree: number;
   category: string;
   /** Neighbor indices (either direction, self excluded). */
@@ -41,9 +56,11 @@ export interface EngineNode extends SimNode {
   members: number;
 }
 
-export interface EngineEdge {
+export interface EngineEdge<E = unknown> {
+  /** Position of this edge in `engine.edges`. */
+  index: number;
   id: string;
-  edge: ResolvedEdge;
+  edge: ResolvedEdge<E>;
   source: number;
   target: number;
   /** Sideways offset of the curve, for parallel edges. */
@@ -54,7 +71,7 @@ export interface EngineEdge {
    * For an edge to or from a collapsed group's super node, the data's edges it stands for: several are
    * bundled into one per direction (`edge` is then made up: caption `×N`, thicker). Null for other edges.
    */
-  bundle: ResolvedEdge[] | null;
+  bundle: ResolvedEdge<E>[] | null;
 }
 
 /** The nodes' fills, as `GraphEngine.nodeColors` gives them. */
@@ -87,6 +104,12 @@ export interface EngineOptions {
   fitPadding: number;
 }
 
+/** Constructor options for `GraphEngine`, optionally overriding the registered native backend. */
+export type GraphEngineInit = Partial<EngineOptions> & {
+  /** Overrides `nativeBackend()` for this engine instance (`null` forces pure TypeScript). */
+  native?: NativeBackend | null;
+};
+
 export const DEFAULT_OPTIONS: EngineOptions = {
   layout: "force",
   force: {},
@@ -105,25 +128,31 @@ export const DEFAULT_OPTIONS: EngineOptions = {
 };
 
 /** What the engine reports to its host. */
-export type EngineEvent =
-  | { type: "selection"; selection: Selection }
-  | { type: "hover"; target: HitTarget | null }
-  | { type: "group"; group: GraphGroup; collapsed: boolean };
-
-/**
- * Joins ids into keys (node pairs, bundles) and starts the ids of super nodes and edge bundles, so they never
- * meet the data's own: a private-use character, which no real id has. Not NUL: the release build's minifier
- * writes a NUL in a string (escaped or built with `String.fromCharCode(0)`) as a raw NUL byte, and the web
- * packager refuses a bundle with one.
- */
-const SEP = String.fromCharCode(0xe000);
-const SUPER_PREFIX = SEP + "group:";
-const BUNDLE_PREFIX = SEP + "bundle:";
+export type EngineEvent<N = unknown, E = unknown> =
+  | { type: "selection"; selection: Selection<N, E> }
+  | { type: "hover"; target: HitTarget<N, E> | null }
+  | { type: "group"; group: GraphGroup<N>; collapsed: boolean };
 
 interface Viewport {
   k: number;
   tx: number;
   ty: number;
+}
+
+interface PainterSyncState {
+  edgesVersion: number;
+  geometryVersion: number;
+  nodes: readonly EngineNode<unknown>[] | null;
+  radiiVersion: number;
+}
+
+interface StagedModel<N, E> {
+  model: Map<string, StagedModelNode<N>>;
+  modelNodes: StagedModelNode<N>[];
+  modelEdges: ResolvedEdge<E>[];
+  modelDegree: Map<string, number>;
+  modelIncident: Map<string, ResolvedEdge<E>[]>;
+  collapsed: Set<string>;
 }
 
 /** How long the first load may tick before its first frame, in ms. */
@@ -132,13 +161,12 @@ const WARM_UP_MS = 60;
 const LOAD_SLICE_MS = 40;
 /** Loading checks whether to yield once every this + 1 items. */
 const CHUNK_MASK = 2047;
-const PARALLEL_SPACING = 22;
 const TWEEN_MS = 450;
 const VIEW_TWEEN_MS = 300;
 
-export class GraphEngine {
-  nodes: EngineNode[] = [];
-  edges: EngineEdge[] = [];
+export class GraphEngine<N = unknown, E = unknown> {
+  nodes: EngineNode<N>[] = [];
+  edges: EngineEdge<E>[] = [];
   options: EngineOptions;
   readonly sim: ForceSimulation;
 
@@ -155,11 +183,11 @@ export class GraphEngine {
   /** The hovered target (pointer over it), or null. */
   hovered: { kind: "node"; index: number } | { kind: "edge"; index: number } | null = null;
   /**
-   * The primary selection, by id: the edge selected, or the node selected last. With several nodes
-   * selected, `selectedNodes` holds them all.
+   * The primary selection, by id: the edge/bundle selected, collapsed group id, or the node selected last.
+   * With several nodes selected, `selectedNodes` holds them all.
    */
-  selected: { kind: "node" | "edge" | "group"; id: string } | null = null;
-  /** The selected nodes' ids, in the order they were selected: the primary one is last. Empty for an edge. */
+  selected: { kind: "node" | "edge" | "group" | "bundle"; id: string } | null = null;
+  /** The selected nodes' ids, in the order they were selected: the primary one is last. Empty for an edge/group/bundle. */
   selectedNodes: ReadonlySet<string> = new Set();
   /** The selection box being dragged, in screen points, or null. */
   marquee: { x0: number; y0: number; x1: number; y1: number } | null = null;
@@ -168,23 +196,27 @@ export class GraphEngine {
 
   /** Something changed that the next frame must draw. */
   dirty = true;
-  /** Bumped whenever positions change, to invalidate cached edge shapes. */
+  /** Bumped whenever positions or radii change, to invalidate cached edge shapes and bounds. */
   geometryVersion = 0;
 
-  onEvent: ((e: EngineEvent) => void) | null = null;
+  onEvent: ((e: EngineEvent<N, E>) => void) | null = null;
 
   /** What is drawn, by id: the visible nodes of the data and the super nodes of collapsed groups. */
-  private byId = new Map<string, EngineNode>();
-  private edgeById = new Map<string, EngineEdge>();
+  private byId = new Map<string, EngineNode<N>>();
+  private edgeById = new Map<string, EngineEdge<E>>();
+  /** Incident drawn edge indices per drawn node index, for O(deg) focus computation. */
+  private drawnIncident: number[][] = [];
   /** Every node of the data by id, members of collapsed groups too (they keep their positions there). */
-  private model = new Map<string, EngineNode>();
-  private modelNodes: EngineNode[] = [];
+  private model = new Map<string, EngineNode<N>>();
+  private modelNodes: EngineNode<N>[] = [];
   /** Every edge of the data with both ends present, its id resolved. */
-  private modelEdges: ResolvedEdge[] = [];
+  private modelEdges: ResolvedEdge<E>[] = [];
   private modelDegree = new Map<string, number>();
+  /** Incident resolved edges per data node id, for O(deg) `edgesOf` / `neighborsOf`. */
+  private modelIncident = new Map<string, ResolvedEdge<E>[]>();
   /** The collapsed groups, and their super nodes. */
   private collapsed = new Set<string>();
-  private supers = new Map<string, EngineNode>();
+  private supers = new Map<string, EngineNode<N>>();
   /** Where a collapsed group's members were centered when it collapsed: expanding moves them by the super node's travel. */
   private anchors = new Map<string, Pt>();
   private groupLabels = new Map<string, string>();
@@ -200,6 +232,10 @@ export class GraphEngine {
   private dragWasPinned = false;
   /** The other selected nodes that move with the dragged one: index, offset, and whether it was pinned. */
   private dragGroup: { index: number; dx: number; dy: number; wasPinned: boolean }[] = [];
+  /** Indices currently being dragged (primary + co-dragged). */
+  private dragIndices = new Set<number>();
+  /** Indices whose `fx`/`fy` were temporarily set only for the current drag (not genuinely pinned). */
+  private tempPinned = new Set<number>();
   /** The selection a box drag started from (it adds to it), or null for a fresh one. */
   private marqueeBase: string[] | null = null;
   /** Layout ticks wait until then (ms, `performance.now`) while the user pans or zooms. */
@@ -217,32 +253,49 @@ export class GraphEngine {
   /** When the last reduced-motion progress was shown (ms). */
   private lastQuietDraw = -Infinity;
 
-  /** Traces edges and nodes into batched paths in Rust, when `setNativeBackend` registered a backend. */
-  readonly painter: NativeGraphPainter | null;
+  /** Optional Rust painter constructor captured at creation time; instantiated lazily on first access. */
+  private readonly painterCtor: (new () => NativeGraphPainter) | null;
+  private _painter: NativeGraphPainter | null = null;
+  private readonly painterStates = new WeakMap<NativeGraphPainter, PainterSyncState>();
   /** The edges with a color or width of their own, which are drawn one by one (the rest are batched). */
   customEdges: number[] = [];
 
   /** Bumped when the data changes (nodes' own colors); slot changes have the slots' version. */
   private colorStamp = 0;
-  private colorCache: { palette: readonly string[]; other: string; stamp: number; slots: number; colors: NodeColors } | null = null;
-  /** The positions the painter has, as `geometryVersion` stood when they were sent. */
-  private paintedVersion = -1;
-  private paintedNodes: EngineNode[] | null = null;
+  private colorCache: { palette: string[]; other: string; stamp: number; slots: number; colors: NodeColors } | null = null;
+  /** Cached bounding box of drawn nodes, keyed by `geometryVersion`. */
+  private boundsCache: { version: number; bounds: GraphBounds | null } | null = null;
   private paintBuffer = new Float64Array(0);
   /** The load `setDataAsync` has under way, the data waiting for its turn, and the loop running them. */
   private loadSteps_: Generator<void, void, void> | null = null;
-  private pendingData: GraphData | null = null;
+  private pendingData: GraphDataInput<N, E> | null = null;
+  private pendingSliceMs = LOAD_SLICE_MS;
   private loadRun: Promise<void> | null = null;
   private afterLoad: (() => void)[] = [];
-  /** Bumped when radii change; the painter's radii are as of `paintedRadii`. */
+  /** Bumped when radii or drawn edges change; tracked per painter via `painterStates`. */
   private radiiVersion = 0;
-  private paintedRadii = -1;
+  private edgesVersion = 0;
 
-  constructor(options: Partial<EngineOptions> = {}) {
-    this.options = { ...DEFAULT_OPTIONS, ...options };
-    this.sim = new ForceSimulation(this.options.force);
-    const native = nativeBackend();
-    this.painter = native?.GraphPainter ? new native.GraphPainter() : null;
+  constructor(options: GraphEngineInit = {}, native?: NativeBackend | null) {
+    const { native: optionNative, ...engineOptions } = options;
+    const backend = native !== undefined ? native : optionNative !== undefined ? optionNative : nativeBackend();
+    this.options = { ...DEFAULT_OPTIONS, ...engineOptions };
+    this.sim = new ForceSimulation(this.options.force, backend);
+    this.painterCtor = backend?.GraphPainter ?? null;
+  }
+
+  /**
+   * Traces edges and nodes into batched paths in Rust, when a backend with `GraphPainter` is active.
+   * Instantiated lazily so headless engines incur no native painter overhead.
+   */
+  get painter(): NativeGraphPainter | null {
+    if (this._painter === null && this.painterCtor !== null) {
+      this._painter = new this.painterCtor();
+    }
+    if (this._painter !== null) {
+      this.syncPainterEdges(this._painter);
+    }
+    return this._painter;
   }
 
   // -------------------------------------------------------------------------------------------
@@ -252,60 +305,89 @@ export class GraphEngine {
    * Shows `data`. Nodes are matched by id with what is shown already: they keep their positions, pins
    * and selection; new ones start next to a neighbor that is already placed.
    */
-  setData(data: GraphData) {
-    this.finishLoad();
+  setData(data: GraphDataInput<N, E>) {
+    // Supersede any in-flight or queued async load without wasting work draining it.
+    this.loadSteps_ = null;
     this.pendingData = null;
     drain(this.loadSteps(data));
+    this.flushAfterLoad();
   }
 
   /**
    * Shows `data` as `setData` does, but at most about `sliceMs` at a time, with turns of the event loop in
    * between: a graph too large to load in one call (NSH stops any call into JS after 2 s) still loads, and
-   * the app keeps answering meanwhile. While it loads, `loading` is true and the engine is half updated:
-   * don't step, draw or hit-test it. Calls that change the graph (`setData`, `setOptions`, collapsing)
-   * finish the load at once first. Data given again while one loads waits, and only the latest is loaded;
-   * the promise resolves once it is shown.
+   * the app keeps answering meanwhile. Staging never mutates the live graph until a single atomic commit at
+   * the end. Data given again while one loads aborts the superseded load immediately, and only the latest is
+   * loaded; the promise resolves once it is shown (or cancelled via `cancelLoad`).
    */
-  setDataAsync(data: GraphData, sliceMs = LOAD_SLICE_MS): Promise<void> {
+  setDataAsync(data: GraphDataInput<N, E>, sliceMs = LOAD_SLICE_MS): Promise<void> {
     this.pendingData = data;
+    this.pendingSliceMs = sliceMs;
+    // Immediately abort any superseded in-flight generator (live state is untouched).
+    if (this.loadSteps_) this.loadSteps_ = null;
     if (!this.loadRun) {
-      this.loadRun = this.runLoads(sliceMs).finally(() => {
+      this.loadRun = this.runLoads().finally(() => {
         this.loadRun = null;
       });
     }
     return this.loadRun;
   }
 
-  /** Whether `setDataAsync` is part way through a load. */
+  /** Cancels any in-flight or queued `setDataAsync` load and drops pending `whenLoaded` callbacks. */
+  cancelLoad() {
+    this.loadSteps_ = null;
+    this.pendingData = null;
+    this.afterLoad = [];
+  }
+
+  /** Whether `setDataAsync` is part way through or has queued a load. */
   get loading(): boolean {
-    return this.loadSteps_ !== null;
+    return this.loadSteps_ !== null || this.pendingData !== null;
   }
 
   /** Runs `fn` now, or once the data `setDataAsync` is loading is shown. */
   whenLoaded(fn: () => void) {
-    if (this.loading || this.pendingData) this.afterLoad.push(fn);
+    if (this.loading) this.afterLoad.push(fn);
     else fn();
   }
 
-  /** Finishes the load `setDataAsync` has under way, in this call. */
+  /** Finishes the load `setDataAsync` has under way (or queued), in this call. */
   finishLoad() {
+    if (this.pendingData !== null) {
+      const data = this.pendingData;
+      this.pendingData = null;
+      this.loadSteps_ = null;
+      drain(this.loadSteps(data));
+      this.flushAfterLoad();
+      return;
+    }
     const g = this.loadSteps_;
     if (!g) return;
     this.loadSteps_ = null;
     drain(g);
+    this.flushAfterLoad();
   }
 
-  private async runLoads(sliceMs: number) {
+  private flushAfterLoad() {
+    if (this.loading || this.afterLoad.length === 0) return;
+    const queued = this.afterLoad;
+    this.afterLoad = [];
+    for (const fn of queued) fn();
+  }
+
+  private async runLoads() {
     while (this.pendingData) {
-      const g = this.loadSteps(this.pendingData);
+      const data = this.pendingData;
+      const sliceMs = this.pendingSliceMs;
       this.pendingData = null;
+      const g = this.loadSteps(data);
       this.loadSteps_ = g;
       try {
         for (;;) {
           const end = now() + sliceMs;
           let r = g.next();
-          while (!r.done && now() < end) r = g.next();
-          if (r.done || this.loadSteps_ !== g) break; // done, or `finishLoad` finished it
+          while (!r.done && this.loadSteps_ === g && now() < end) r = g.next();
+          if (r.done || this.loadSteps_ !== g) break; // done, cancelled, superseded, or drained by `finishLoad`
           await new Promise((resolve) => setTimeout(resolve, 0));
           if (this.loadSteps_ !== g) break;
         }
@@ -313,33 +395,38 @@ export class GraphEngine {
         if (this.loadSteps_ === g) this.loadSteps_ = null;
       }
     }
-    const queued = this.afterLoad;
-    this.afterLoad = [];
-    for (const fn of queued) fn();
+    this.flushAfterLoad();
   }
 
-  private *loadSteps(data: GraphData): Generator<void, void, void> {
+  private *loadSteps(data: GraphDataInput<N, E>): Generator<void, void, void> {
     const previous = this.model;
-    const model = new Map<string, EngineNode>();
-    const modelNodes: EngineNode[] = [];
+    const model = new Map<string, StagedModelNode<N>>();
+    const modelNodes: StagedModelNode<N>[] = [];
     let work = 0;
     for (const node of data.nodes) {
       if ((++work & CHUNK_MASK) === 0) yield;
       if (model.has(node.id)) continue; // first one wins
-      let n = previous.get(node.id);
-      if (n) n.node = node;
-      else n = newEngineNode(node.id, node);
-      n.group = node.group ?? null;
-      n.category = node.category ?? "";
-      model.set(node.id, n);
-      modelNodes.push(n);
+      const existing = previous.get(node.id);
+      const ref = existing ?? newEngineNode<N>(node.id, node);
+      const staged: StagedModelNode<N> = {
+        ref,
+        id: node.id,
+        node,
+        group: node.group ?? null,
+        category: node.category ?? "",
+        x: existing ? existing.x : NaN,
+        y: existing ? existing.y : NaN,
+      };
+      model.set(node.id, staged);
+      modelNodes.push(staged);
     }
 
-    // Edges: drop those with a missing end, and give each an id (parallel ones are numbered).
-    const modelEdges: ResolvedEdge[] = [];
+    // Edges: drop those with a missing end, and give each a unique id (parallel ones are numbered).
+    const modelEdges: ResolvedEdge<E>[] = [];
     const ids = new Set<string>();
     const pairCount = new Map<string, number>();
     const degree = new Map<string, number>();
+    const incident = new Map<string, ResolvedEdge<E>[]>();
     for (const edge of data.edges) {
       if ((++work & CHUNK_MASK) === 0) yield;
       if (!model.has(edge.from) || !model.has(edge.to)) continue;
@@ -347,26 +434,37 @@ export class GraphEngine {
       const nth = pairCount.get(pair) ?? 0;
       pairCount.set(pair, nth + 1);
       let id = edge.id ?? `${edge.from}->${edge.to}#${nth}`;
-      if (ids.has(id)) id = `${id}~${modelEdges.length}`;
+      if (ids.has(id)) {
+        const base = id;
+        let suffix = modelEdges.length;
+        do {
+          id = `${base}~${suffix++}`;
+        } while (ids.has(id));
+      }
       ids.add(id);
-      modelEdges.push(edge.id === id ? (edge as ResolvedEdge) : { ...edge, id });
+      const resolved: ResolvedEdge<E> = edge.id === id ? (edge as ResolvedEdge<E>) : { ...edge, id };
+      modelEdges.push(resolved);
       degree.set(edge.from, (degree.get(edge.from) ?? 0) + 1);
-      if (edge.to !== edge.from) degree.set(edge.to, (degree.get(edge.to) ?? 0) + 1);
+      const fromList = incident.get(edge.from);
+      if (fromList) fromList.push(resolved);
+      else incident.set(edge.from, [resolved]);
+      if (edge.to !== edge.from) {
+        degree.set(edge.to, (degree.get(edge.to) ?? 0) + 1);
+        const toList = incident.get(edge.to);
+        if (toList) toList.push(resolved);
+        else incident.set(edge.to, [resolved]);
+      }
     }
 
-    this.model = model;
-    this.modelNodes = modelNodes;
-    this.modelEdges = modelEdges;
-    this.modelDegree = degree;
-    // Groups that are gone are no longer collapsed.
-    const present = this.groupIds();
-    for (const g of [...this.collapsed]) {
-      if (present.has(g)) continue;
-      this.collapsed.delete(g);
-      this.supers.delete(g);
-      this.anchors.delete(g);
-    }
-    yield* this.rebuildSteps(null);
+    // Groups that are gone are no longer collapsed (staged; live `this.collapsed` stays untouched until commit).
+    const present = groupIdsOf(modelNodes);
+    const collapsed = new Set<string>();
+    for (const g of this.collapsed) if (present.has(g)) collapsed.add(g);
+
+    yield* this.stageAndCommit(
+      { model, modelNodes, modelEdges, modelDegree: degree, modelIncident: incident, collapsed },
+      null,
+    );
   }
 
   /**
@@ -377,234 +475,199 @@ export class GraphEngine {
    */
   private rebuild(alpha: number | null) {
     this.finishLoad();
-    drain(this.rebuildSteps(alpha));
+    const model = new Map<string, StagedModelNode<N>>();
+    const modelNodes: StagedModelNode<N>[] = new Array(this.modelNodes.length);
+    for (let i = 0; i < this.modelNodes.length; i++) {
+      const n = this.modelNodes[i];
+      const staged: StagedModelNode<N> = {
+        ref: n,
+        id: n.id,
+        node: n.node,
+        group: n.group,
+        category: n.category,
+        x: n.x,
+        y: n.y,
+      };
+      modelNodes[i] = staged;
+      model.set(n.id, staged);
+    }
+    drain(
+      this.stageAndCommit(
+        {
+          model,
+          modelNodes,
+          modelEdges: this.modelEdges,
+          modelDegree: this.modelDegree,
+          modelIncident: this.modelIncident,
+          collapsed: new Set(this.collapsed),
+        },
+        alpha,
+      ),
+    );
   }
 
-  private *rebuildSteps(alpha: number | null): Generator<void, void, void> {
-    let work = 0;
-    const previous = this.byId;
-    const nodes: EngineNode[] = [];
-    const byId = new Map<string, EngineNode>();
-    const show = (n: EngineNode) => {
-      n.index = nodes.length;
-      n.degree = 0;
-      n.neighbors = new Set();
-      nodes.push(n);
-      byId.set(n.id, n);
-    };
-    const hidden = new Map<string, EngineNode[]>();
-    for (const n of this.modelNodes) {
-      if ((++work & CHUNK_MASK) === 0) yield;
-      if (n.group !== null && this.collapsed.has(n.group)) {
-        const list = hidden.get(n.group);
-        if (list) list.push(n);
-        else hidden.set(n.group, [n]);
-      } else {
-        show(n);
-      }
-    }
-    for (const [g, members] of hidden) {
-      let s = this.supers.get(g);
-      if (!s) {
-        s = newEngineNode(SUPER_PREFIX + g, { id: SUPER_PREFIX + g });
-        const c = centroid(members);
-        s.x = c.x;
-        s.y = c.y;
-        this.supers.set(g, s);
-        this.anchors.set(g, c);
-      }
-      s.superOf = g;
-      s.members = members.length;
-      s.category = majorityCategory(members);
-      s.node = { id: s.id, caption: this.groupLabels.get(g) ?? g, category: s.category || undefined, group: g };
-      show(s);
-    }
-    let added = 0;
-    for (const n of nodes) if (!previous.has(n.id)) added++;
-    let removed = 0;
-    for (const id of previous.keys()) if (!byId.has(id)) removed++;
+  private *stageAndCommit(stagedModel: StagedModel<N, E>, alpha: number | null): Generator<void, void, void> {
+    const proj: StagedProjection<N, E> = yield* projectDrawnGraphSteps<N, E>({
+      model: stagedModel.model,
+      modelNodes: stagedModel.modelNodes,
+      modelEdges: stagedModel.modelEdges,
+      collapsed: stagedModel.collapsed,
+      existingSupers: this.supers,
+      existingAnchors: this.anchors,
+      groupLabels: this.groupLabels,
+      previousById: this.byId,
+      createNode: newEngineNode,
+      chunkMask: CHUNK_MASK,
+      packForPainter: this._painter !== null,
+    });
+
+    const { hubDegree, maxDegree } = computeHubs(proj.drawn);
+    computeRadii(proj.drawn, this.options.nodeSizing);
     yield;
+    yield* this.placeStagedNodes(proj.drawn);
 
-    // The node that draws a data node: itself, or its group's super node.
-    const slot = (id: string): EngineNode => {
-      const n = this.model.get(id)!;
-      return n.group !== null && this.collapsed.has(n.group) ? this.supers.get(n.group)! : n;
-    };
-    const edges: EngineEdge[] = [];
-    const merged = new Map<string, EngineEdge>();
-    for (const edge of this.modelEdges) {
-      if ((++work & CHUNK_MASK) === 0) yield;
-      const s = slot(edge.from);
-      const t = slot(edge.to);
-      const touchesGroup = s.superOf !== null || t.superOf !== null;
-      if (touchesGroup && s === t) continue; // inside a collapsed group
-      const key = touchesGroup ? `${s.index},${t.index}` : "";
-      const into = touchesGroup ? merged.get(key) : undefined;
-      if (into) {
-        into.bundle!.push(edge);
-        continue;
+    // Single synchronous atomic commit: no yields past this point.
+    this.commitStaged(stagedModel, proj, hubDegree, maxDegree, alpha);
+  }
+
+  private commitStaged(
+    stagedModel: StagedModel<N, E>,
+    proj: StagedProjection<N, E>,
+    hubDegree: number,
+    maxDegree: number,
+    alpha: number | null,
+  ) {
+    // Cleanly cancel any in-progress drag BEFORE committing / sending pins to `sim.setGraph`, so
+    // `sim.alphaTarget` resets to 0 and non-sticky dragged nodes do not stay permanently pinned.
+    this.cancelDrag();
+    this.marquee = null;
+    this.marqueeBase = null;
+    this.tween = null;
+
+    // Update model nodes (including hidden members of collapsed groups).
+    const model = new Map<string, EngineNode<N>>();
+    const modelNodes: EngineNode<N>[] = new Array(stagedModel.modelNodes.length);
+    for (let i = 0; i < stagedModel.modelNodes.length; i++) {
+      const m = stagedModel.modelNodes[i];
+      const ref = m.ref;
+      ref.node = m.node;
+      ref.group = m.group;
+      ref.category = m.category;
+      model.set(m.id, ref);
+      modelNodes[i] = ref;
+    }
+
+    // Apply staged drawn-node metadata and placed positions onto the node objects.
+    const nodes: EngineNode<N>[] = new Array(proj.drawn.length);
+    const drawnIncident: number[][] = new Array(proj.drawn.length);
+    for (let i = 0; i < proj.drawn.length; i++) {
+      const d = proj.drawn[i];
+      const ref = d.ref;
+      ref.index = d.index;
+      ref.node = d.node;
+      ref.group = d.group;
+      ref.category = d.category;
+      ref.superOf = d.superOf;
+      ref.members = d.members;
+      ref.degree = d.degree;
+      ref.neighbors = d.neighbors;
+      ref.r = d.r;
+      if (Number.isNaN(ref.x) || Number.isNaN(ref.y)) {
+        ref.x = d.x;
+        ref.y = d.y;
       }
-      const e: EngineEdge = {
-        id: edge.id,
-        edge,
-        source: s.index,
-        target: t.index,
-        bend: 0,
-        self: s === t,
-        loopIndex: 0,
-        bundle: touchesGroup ? [edge] : null,
-      };
-      edges.push(e);
-      if (touchesGroup) merged.set(key, e);
-    }
-    this.bundleCount = 0;
-    for (const e of merged.values()) {
-      const count = e.bundle!.length;
-      if (count < 2) continue; // one edge: drawn as it is, only its end moved
-      const from = nodes[e.source].id;
-      const to = nodes[e.target].id;
-      e.id = `${BUNDLE_PREFIX}${from}${SEP}${to}`;
-      e.edge = { id: e.id, from, to, caption: `×${count}`, width: Math.min(6, 1.5 + Math.sqrt(count - 1)) };
-      this.bundleCount++;
-    }
-
-    // Number parallel edges and loops, and count degrees and neighbors, as drawn.
-    const pairCount = new Map<string, number>();
-    const pairs: string[] = [];
-    const edgeById = new Map<string, EngineEdge>();
-    for (const e of edges) {
-      if ((++work & CHUNK_MASK) === 0) yield;
-      const s = nodes[e.source];
-      const t = nodes[e.target];
-      const pair = s.id < t.id ? `${s.id}${SEP}${t.id}` : `${t.id}${SEP}${s.id}`;
-      const nth = pairCount.get(pair) ?? 0;
-      pairCount.set(pair, nth + 1);
-      e.loopIndex = nth;
-      pairs.push(pair);
-      edgeById.set(e.id, e);
-      if (s !== t) {
-        s.degree++;
-        t.degree++;
-        s.neighbors.add(t.index);
-        t.neighbors.add(s.index);
-      } else {
-        s.degree++;
+      if (ref.node.pinned === true) {
+        ref.fx = ref.x;
+        ref.fy = ref.y;
+        ref.pinnedByData = true;
+      } else if (ref.node.pinned === false && ref.pinnedByData) {
+        ref.fx = ref.fy = null;
+        ref.pinnedByData = false;
       }
+      nodes[i] = ref;
+      drawnIncident[i] = d.incident;
     }
-    const customEdges: number[] = [];
-    for (let i = 0; i < edges.length; i++) {
-      if ((++work & CHUNK_MASK) === 0) yield;
-      const e = edges[i];
-      if (e.edge.color || strokeWidth(e.edge.width) !== 1.5) customEdges.push(i);
-      if (e.self) continue;
-      const m = pairCount.get(pairs[i])!;
-      if (m < 2) continue;
-      // Spread m parallel edges symmetrically; flip for edges drawn the other way round.
-      const offset = (e.loopIndex - (m - 1) / 2) * PARALLEL_SPACING;
-      e.bend = nodes[e.source].id < nodes[e.target].id ? offset : -offset;
-    }
-    yield;
 
-    // From here on the engine shows the new graph.
+    this.model = model;
+    this.modelNodes = modelNodes;
+    this.modelEdges = stagedModel.modelEdges;
+    this.modelDegree = stagedModel.modelDegree;
+    this.modelIncident = stagedModel.modelIncident;
+    this.collapsed = stagedModel.collapsed;
+    this.supers = proj.supers;
+    this.anchors = proj.anchors;
+
     this.nodes = nodes;
-    this.edges = edges;
-    this.customEdges = customEdges;
-    this.colorStamp++;
-    this.byId = byId;
-    this.edgeById = edgeById;
-    this.findHubs();
-    this.updateRadii();
-    yield;
-    yield* this.placeNewNodes();
-    for (const n of nodes) {
-      if ((++work & CHUNK_MASK) === 0) yield;
-      if (n.node.pinned === true) {
-        n.fx = n.x;
-        n.fy = n.y;
-        n.pinnedByData = true;
-      } else if (n.node.pinned === false && n.pinnedByData) {
-        n.fx = n.fy = null;
-        n.pinnedByData = false;
-      }
-    }
-    const links = new Array<{ source: number; target: number }>(edges.length);
-    for (let i = 0; i < edges.length; i++) {
-      if ((++work & CHUNK_MASK) === 0) yield;
-      links[i] = { source: edges[i].source, target: edges[i].target };
-    }
-    yield;
-    this.sim.setGraph(nodes, links);
-    yield;
+    this.edges = proj.edges;
+    this.drawnIncident = drawnIncident;
+    this.customEdges = proj.customEdges;
+    this.bundleCount = proj.bundleCount;
+    this.byId = proj.byId;
+    this.edgeById = proj.edgeById;
+    this.hubDegree = hubDegree;
+    this.maxDegree = maxDegree;
 
-    // Keep hover and selection when their target is still there. Selected nodes stay selected while
-    // their group is collapsed; an edge bundled away, or a group expanded, is let go.
+    // Truncate cached edge shapes so shrinking a large graph does not leak memory.
+    this.shapes.length = 0;
+    this.shapeStamp.length = 0;
+    this.colorStamp++;
+    this.radiiVersion++;
+    this.edgesVersion++;
+
+    this.sim.setGraph(nodes, proj.links);
+
+    // Clear hover (notifying listeners) and reconcile selection.
+    const hadHover = this.hovered !== null;
     this.hovered = null;
-    if (this.selected?.kind === "edge") {
-      if (!edgeById.has(this.selected.id)) this.setSelected(null);
+    if (this.selected?.kind === "edge" || this.selected?.kind === "bundle") {
+      if (!proj.edgeById.has(this.selected.id)) this.setSelected(null);
     } else if (this.selected?.kind === "group") {
-      if (!this.supers.has(this.selected.id)) this.setSelected(null);
+      if (!proj.supers.has(this.selected.id)) this.setSelected(null);
     } else if (this.selected) {
-      const kept = [...this.selectedNodes].filter((id) => this.model.has(id));
+      const kept = [...this.selectedNodes].filter((id) => model.has(id));
       if (kept.length !== this.selectedNodes.size) this.commitNodes(kept);
     }
-    if (this.dragging >= 0) this.dragging = -1;
-    this.dragGroup = [];
 
     this.prepareColors();
-    yield;
     const first = !this.loaded;
     this.loaded = this.loaded || nodes.length > 0;
-    if (first || added > 0 || removed > 0) {
-      this.runLayout(first ? 1 : alpha ?? (added > 0 ? 0.6 : 0.3), first);
+    if (first || proj.added > 0 || proj.removed > 0) {
+      this.runLayout(first ? 1 : alpha ?? (proj.added > 0 ? 0.6 : 0.3), first);
     }
     this.geometryVersion++;
     this.dirty = true;
-    if (this.painter) {
-      yield;
-      const packed = new Float64Array(edges.length * 5);
-      for (let i = 0, o = 0; i < edges.length; i++, o += 5) {
-        if ((++work & CHUNK_MASK) === 0) yield;
-        const e = edges[i];
-        packed[o] = e.source;
-        packed[o + 1] = e.target;
-        packed[o + 2] = e.bend;
-        packed[o + 3] = e.self ? 1 : 0;
-        packed[o + 4] = e.loopIndex;
-      }
-      this.painter.setEdges(new Uint8Array(packed.buffer));
+
+    if (this._painter !== null && proj.packedEdges !== null) {
+      this._painter.setEdges(proj.packedEdges);
+      this.getPainterState(this._painter).edgesVersion = this.edgesVersion;
+    }
+
+    if (hadHover) {
+      this.onEvent?.({ type: "hover", target: null });
     }
   }
 
   // -------------------------------------------------------------------------------------------
   // Groups
 
-  /** The groups present in the data. */
-  private groupIds(): Set<string> {
-    const ids = new Set<string>();
-    for (const n of this.modelNodes) if (n.group !== null) ids.add(n.group);
-    return ids;
-  }
-
   /** The groups (communities) in the data, in the order they first appear. */
-  groups(): GraphGroup[] {
-    const members = new Map<string, GraphNode[]>();
-    for (const n of this.modelNodes) {
-      if (n.group === null) continue;
-      const list = members.get(n.group);
-      if (list) list.push(n.node);
-      else members.set(n.group, [n.node]);
+  groups(): GraphGroup<N>[] {
+    const members = collectGroupMembers(this.modelNodes);
+    const out: GraphGroup<N>[] = [];
+    for (const [id, list] of members) {
+      out.push(this.groupInfo(id, list.map((n) => n.node)));
     }
-    return [...members].map(([id, nodes]) => this.groupInfo(id, nodes));
+    return out;
   }
 
   /** A group by id, or undefined when no node has it. */
-  group(id: string): GraphGroup | undefined {
-    const nodes: GraphNode[] = [];
+  group(id: string): GraphGroup<N> | undefined {
+    const nodes: GraphNode<N>[] = [];
     for (const n of this.modelNodes) if (n.group === id) nodes.push(n.node);
     return nodes.length > 0 ? this.groupInfo(id, nodes) : undefined;
   }
 
-  private groupInfo(id: string, nodes: GraphNode[]): GraphGroup {
+  private groupInfo(id: string, nodes: GraphNode<N>[]): GraphGroup<N> {
     return { id, label: this.groupLabels.get(id) ?? id, collapsed: this.collapsed.has(id), nodes };
   }
 
@@ -614,7 +677,7 @@ export class GraphEngine {
 
   /** The id of a group's super node (drawn only while the group is collapsed). */
   superId(group: string): string {
-    return SUPER_PREFIX + group;
+    return groupSuperId(group);
   }
 
   /** How many super nodes are drawn. */
@@ -639,40 +702,38 @@ export class GraphEngine {
    */
   setGroupsCollapsed(ids: Iterable<string> | null, collapse: boolean) {
     this.finishLoad();
-    const present = this.groupIds();
-    const targets = [...new Set(ids ?? present)].filter((g) => present.has(g) && this.collapsed.has(g) !== collapse);
+    const byGroup = collectGroupMembers(this.modelNodes);
+    const targets = [...new Set(ids ?? byGroup.keys())].filter(
+      (g) => byGroup.has(g) && this.collapsed.has(g) !== collapse,
+    );
     if (targets.length === 0) return;
     for (const g of targets) {
-      const members = this.modelNodes.filter((n) => n.group === g);
+      const members = byGroup.get(g)!;
       if (collapse) {
         const c = centroid(members);
-        const s = newEngineNode(SUPER_PREFIX + g, { id: SUPER_PREFIX + g });
+        const sid = groupSuperId(g);
+        const s = newEngineNode<N>(sid, { id: sid });
         s.x = c.x;
         s.y = c.y;
         this.supers.set(g, s);
         this.anchors.set(g, c);
         this.collapsed.add(g);
       } else {
-        const s = this.supers.get(g);
-        const a = this.anchors.get(g);
-        if (s && a && Number.isFinite(s.x - a.x) && Number.isFinite(s.y - a.y)) {
-          const dx = s.x - a.x;
-          const dy = s.y - a.y;
-          for (const n of members) {
-            n.x += dx;
-            n.y += dy;
-            n.vx = n.vy = 0;
-            if (n.fx !== null) n.fx += dx;
-            if (n.fy !== null) n.fy += dy;
-          }
-        }
+        applyExpandTravel(members, this.supers.get(g), this.anchors.get(g));
         this.supers.delete(g);
         this.anchors.delete(g);
         this.collapsed.delete(g);
       }
     }
     this.rebuild(0.35);
-    for (const g of targets) this.onEvent?.({ type: "group", group: this.group(g)!, collapsed: collapse });
+    for (const g of targets) {
+      const members = byGroup.get(g)!;
+      this.onEvent?.({
+        type: "group",
+        group: this.groupInfo(g, members.map((n) => n.node)),
+        collapsed: collapse,
+      });
+    }
   }
 
   /** Collapses a group if it is expanded, expands it if collapsed. */
@@ -715,6 +776,18 @@ export class GraphEngine {
     return -1;
   }
 
+  /** The index (in `edges`) of a drawn edge or bundle by id, or -1. */
+  edgeIndex(id: string): number {
+    return this.edgeById.get(id)?.index ?? -1;
+  }
+
+  /** The index (in `edges`) of the currently selected edge or bundle, or -1. */
+  selectedEdgeIndex(): number {
+    const s = this.selected;
+    if (!s || (s.kind !== "edge" && s.kind !== "bundle")) return -1;
+    return this.edgeById.get(s.id)?.index ?? -1;
+  }
+
   /** Gives palette slots to the categories (or groups) shown, biggest first. */
   private prepareColors(reset = false) {
     const counts = new Map<string, number>();
@@ -728,58 +801,17 @@ export class GraphEngine {
     this.slots.prepare(keys);
   }
 
-  private findHubs() {
-    // The degrees' median by counting: no sort.
-    let max = 0;
-    let count = 0;
-    for (const n of this.nodes) {
-      if (n.superOf !== null) continue;
-      count++;
-      if (n.degree > max) max = n.degree;
-    }
-    const histogram = new Uint32Array(max + 1);
-    for (const n of this.nodes) if (n.superOf === null) histogram[n.degree]++;
-    let median = 0;
-    for (let d = 0, seen = 0; d <= max; d++) {
-      seen += histogram[d];
-      if (seen * 2 >= count) {
-        median = d;
-        break;
-      }
-    }
-    const cut = Math.max(3 * Math.max(1, median), max / 4, 3);
-    this.maxDegree = max;
-    this.hubDegree = max >= cut ? cut : Infinity;
-  }
-
   private updateRadii() {
-    const sizing = this.options.nodeSizing;
-    let maxDeg = 1;
-    for (const n of this.nodes) if (n.superOf === null) maxDeg = Math.max(maxDeg, n.degree);
-    const biggest = sizing.kind === "fixed" ? sizing.radius : sizing.max;
-    for (const n of this.nodes) {
-      if (n.superOf !== null) {
-        // A super node: bigger than any node, growing slowly with its member count.
-        n.r = Math.max(1, biggest) * Math.min(2.2, 1.1 + 0.12 * Math.sqrt(n.members));
-        continue;
-      }
-      const own = n.node.size;
-      n.r =
-        own !== undefined && Number.isFinite(own) && own > 0
-          ? own
-          : (sizing.kind === "fixed"
-          ? sizing.radius
-          : sizing.min + (sizing.max - sizing.min) * Math.sqrt(n.degree / maxDeg));
-      if (!(n.r > 0)) n.r = 1;
-    }
+    computeRadii(this.nodes, this.options.nodeSizing);
     this.radiiVersion++;
   }
 
-  private *placeNewNodes(): Generator<void, void, void> {
-    const fresh = this.nodes.filter((n) => Number.isNaN(n.x));
+  private *placeStagedNodes(drawn: StagedDrawnNode<N>[]): Generator<void, void, void> {
+    const fresh: StagedDrawnNode<N>[] = [];
+    for (const d of drawn) if (Number.isNaN(d.x)) fresh.push(d);
     let work = 0;
     if (fresh.length === 0) return;
-    const placedBefore = this.nodes.length - fresh.length;
+    const placedBefore = drawn.length - fresh.length;
     const center = placedBefore > 0 ? this.screenToGraph(this.width / 2, this.height / 2) : { x: 0, y: 0 };
     const linkDistance = this.sim.config.linkDistance;
     let spiral = 0;
@@ -793,9 +825,9 @@ export class GraphEngine {
           n.y = n.node.y!;
           continue;
         }
-        let anchor: EngineNode | null = null;
+        let anchor: StagedDrawnNode<N> | null = null;
         for (const j of n.neighbors) {
-          const m = this.nodes[j];
+          const m = drawn[j];
           if (!Number.isNaN(m.x)) { anchor = m; break; }
         }
         if (anchor && (placedBefore > 0 || pass > 0)) {
@@ -820,19 +852,44 @@ export class GraphEngine {
     const prev = this.options;
     this.options = { ...prev, ...options };
     const o = this.options;
-    if (options.force) this.sim.setConfig(options.force);
-    if (options.nodeSizing && JSON.stringify(options.nodeSizing) !== JSON.stringify(prev.nodeSizing)) {
+
+    let forceChanged = false;
+    if (options.force) {
+      const cur = this.sim.config;
+      for (const key of Object.keys(options.force) as (keyof ForceConfig)[]) {
+        const v = options.force[key];
+        if (v !== undefined && v !== cur[key]) {
+          forceChanged = true;
+          break;
+        }
+      }
+      if (forceChanged) this.sim.setConfig(options.force);
+    }
+
+    const sizingChanged = options.nodeSizing !== undefined && !sameNodeSizing(options.nodeSizing, prev.nodeSizing);
+    if (sizingChanged) {
       this.updateRadii();
       this.sim.changedAll();
       if (o.layout === "force") this.sim.reheat(0.3);
     }
-    if (options.colorBy && options.colorBy !== prev.colorBy) this.prepareColors(true);
+
+    if (options.colorBy !== undefined && options.colorBy !== prev.colorBy) {
+      this.prepareColors(true);
+    }
+
+    const hierarchicalChanged =
+      options.hierarchical !== undefined && !sameHierarchical(options.hierarchical, prev.hierarchical);
     const layoutChanged =
       (options.layout !== undefined && options.layout !== prev.layout) ||
-      (options.hierarchical !== undefined && JSON.stringify(options.hierarchical) !== JSON.stringify(prev.hierarchical));
-    if (layoutChanged) this.runLayout(0.8, false);
-    else if (options.force && o.layout === "force") this.sim.reheat(0.5);
-    this.geometryVersion++;
+      (o.layout === "hierarchical" && hierarchicalChanged);
+
+    if (layoutChanged) {
+      this.runLayout(0.8, false);
+    } else if (forceChanged && o.layout === "force") {
+      this.sim.reheat(0.5);
+    }
+
+    if (sizingChanged || layoutChanged) this.geometryVersion++;
     this.dirty = true;
   }
 
@@ -869,7 +926,9 @@ export class GraphEngine {
           : gridLayout(layoutNodes);
     // Pinned nodes stay where they are.
     this.nodes.forEach((n, i) => {
-      if (n.fx !== null) targets[i] = { x: n.fx, y: n.fy! };
+      if (n.fx !== null || n.fy !== null) {
+        targets[i] = { x: n.fx ?? targets[i].x, y: n.fy ?? targets[i].y };
+      }
     });
     const from = this.nodes.map((n) => ({ x: n.x, y: n.y }));
     if (o.reduceMotion || first) {
@@ -918,7 +977,7 @@ export class GraphEngine {
       const u = Math.min(1, (time - t.start) / TWEEN_MS);
       const e = easeInOut(u);
       this.nodes.forEach((n, i) => {
-        if (n.index === this.dragging) return;
+        if (this.dragIndices.has(i)) return;
         n.x = t.from[i].x + (t.to[i].x - t.from[i].x) * e;
         n.y = t.from[i].y + (t.to[i].y - t.from[i].y) * e;
       });
@@ -990,6 +1049,7 @@ export class GraphEngine {
   // Viewport
 
   setSize(width: number, height: number) {
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return;
     if (width === this.width && height === this.height) return;
     const first = this.width === 0 || this.height === 0;
     if (!first && !this.autoFit) {
@@ -1013,9 +1073,11 @@ export class GraphEngine {
 
   /** Zooms by `factor` keeping the screen point (sx, sy) still. */
   zoomAt(factor: number, sx: number, sy: number) {
-    const { maxZoom } = this.options;
-    const k = clamp(this.k * factor, this.minZoomNow(), maxZoom);
-    if (k === this.k) return;
+    if (!Number.isFinite(factor) || factor <= 0 || !Number.isFinite(sx) || !Number.isFinite(sy)) return;
+    const minK = this.minZoomNow();
+    const maxK = Math.max(minK, this.options.maxZoom);
+    const k = clamp(this.k * factor, minK, maxK);
+    if (!Number.isFinite(k) || k === this.k) return;
     const p = this.screenToGraph(sx, sy);
     this.k = k;
     this.tx = sx - p.x * k;
@@ -1025,9 +1087,12 @@ export class GraphEngine {
 
   /** Zooms by `factor` around the center, animated. */
   zoomBy(factor: number) {
-    const { maxZoom } = this.options;
+    if (!Number.isFinite(factor) || factor <= 0) return;
     const target = this.viewTween ? this.viewTween.to : { k: this.k, tx: this.tx, ty: this.ty };
-    const k = clamp(target.k * factor, this.minZoomNow(), maxZoom);
+    const minK = this.minZoomNow();
+    const maxK = Math.max(minK, this.options.maxZoom);
+    const k = clamp(target.k * factor, minK, maxK);
+    if (!Number.isFinite(k)) return;
     const cx = this.width / 2;
     const cy = this.height / 2;
     const px = (cx - target.tx) / target.k;
@@ -1043,18 +1108,47 @@ export class GraphEngine {
   }
 
   setZoom(k: number) {
-    this.zoomBy(k / (this.viewTween ? this.viewTween.to.k : this.k));
+    if (!Number.isFinite(k) || k <= 0) return;
+    const base = this.viewTween ? this.viewTween.to.k : this.k;
+    if (!Number.isFinite(base) || base <= 0) return;
+    this.zoomBy(k / base);
   }
 
   panBy(dx: number, dy: number) {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
     this.tx += dx;
     this.ty += dy;
     this.userMovedView();
   }
 
-  /** Centers the graph point (x, y), animated. */
+  /** Centers the graph point (x, y), animated. Stops auto-fit and keeps any in-flight target zoom. */
   centerOn(x: number, y: number) {
-    this.animateView({ k: this.k, tx: this.width / 2 - x * this.k, ty: this.height / 2 - y * this.k });
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const k = this.viewTween ? this.viewTween.to.k : this.k;
+    this.autoFit = false;
+    this.animateView({ k, tx: this.width / 2 - x * k, ty: this.height / 2 - y * k });
+  }
+
+  /** Axis-aligned bounds of all finite drawn nodes (including radii), cached per `geometryVersion`. */
+  graphBounds(): GraphBounds | null {
+    const b = this.computeBounds();
+    return b ? { ...b } : null;
+  }
+
+  private computeBounds(): GraphBounds | null {
+    if (this.boundsCache && this.boundsCache.version === this.geometryVersion) return this.boundsCache.bounds;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of this.nodes) {
+      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
+      const r = Number.isFinite(n.r) && n.r > 0 ? n.r : 0;
+      if (n.x - r < x0) x0 = n.x - r;
+      if (n.y - r < y0) y0 = n.y - r;
+      if (n.x + r > x1) x1 = n.x + r;
+      if (n.y + r > y1) y1 = n.y + r;
+    }
+    const bounds = Number.isFinite(x0) ? { x0, y0, x1, y1 } : null;
+    this.boundsCache = { version: this.geometryVersion, bounds };
+    return bounds;
   }
 
   /** Fits the whole graph in view; the viewport then follows the layout again until the user moves it. */
@@ -1065,10 +1159,17 @@ export class GraphEngine {
 
   /** Fits these nodes in view (the rest of the graph may fall outside); the view stops following the layout. */
   fitNodes(ids: Iterable<string>, animated = true) {
-    const picked: EngineNode[] = [];
+    const seen = new Set<EngineNode<N>>();
+    const picked: EngineNode<N>[] = [];
     for (const id of ids) {
       const i = this.drawnIndex(id);
-      if (i >= 0 && !picked.includes(this.nodes[i])) picked.push(this.nodes[i]);
+      if (i >= 0) {
+        const n = this.nodes[i];
+        if (!seen.has(n)) {
+          seen.add(n);
+          picked.push(n);
+        }
+      }
     }
     if (picked.length === 0) return;
     this.autoFit = false;
@@ -1095,26 +1196,34 @@ export class GraphEngine {
   /** The viewport that fits `points`: often the nodes themselves, every frame while the layout runs. */
   private fitViewport(points: Positions, radii?: number[]): Viewport | null {
     if (this.width <= 0 || this.height <= 0 || points.length === 0) return null;
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let i = 0; i < points.length; i++) {
-      const p = points[i];
-      const r = (radii ? radii[i] : this.nodes[i]?.r) ?? 0;
-      if (Number.isNaN(p.x)) continue;
-      x0 = Math.min(x0, p.x - r);
-      y0 = Math.min(y0, p.y - r);
-      x1 = Math.max(x1, p.x + r);
-      y1 = Math.max(y1, p.y + r);
+    let bounds: GraphBounds | null;
+    if (points === this.nodes && !radii) {
+      bounds = this.computeBounds();
+    } else {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i];
+        if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+        const rawR = (radii ? radii[i] : this.nodes[i]?.r) ?? 0;
+        const r = Number.isFinite(rawR) && rawR > 0 ? rawR : 0;
+        if (p.x - r < x0) x0 = p.x - r;
+        if (p.y - r < y0) y0 = p.y - r;
+        if (p.x + r > x1) x1 = p.x + r;
+        if (p.y + r > y1) y1 = p.y + r;
+      }
+      bounds = Number.isFinite(x0) ? { x0, y0, x1, y1 } : null;
     }
-    if (!Number.isFinite(x0)) return null;
+    if (!bounds) return null;
+    const { x0, y0, x1, y1 } = bounds;
     const pad = this.options.fitPadding;
     const w = Math.max(1, x1 - x0);
     const h = Math.max(1, y1 - y0);
+    const availW = Math.max(1, this.width - pad * 2);
+    const availH = Math.max(1, this.height - pad * 2);
     // Below minZoom when that is what showing everything takes: minZoom limits the user, not fitting.
-    const k = clamp(
-      Math.min((this.width - pad * 2) / w, (this.height - pad * 2) / h),
-      Math.min(this.options.minZoom, 1e-4),
-      Math.min(this.options.maxZoom, 1.5),
-    );
+    const lo = Math.min(this.options.minZoom, 1e-4);
+    const hi = Math.max(lo, Math.min(this.options.maxZoom, 1.5));
+    const k = clamp(Math.min(availW / w, availH / h), lo, hi);
     return { k, tx: this.width / 2 - ((x0 + x1) / 2) * k, ty: this.height / 2 - ((y0 + y1) / 2) * k };
   }
 
@@ -1204,13 +1313,13 @@ export class GraphEngine {
    * What is under the screen point (sx, sy). `slop` widens targets, in screen points (more for touch).
    * Nodes win over edges; the topmost node (drawn last) wins.
    */
-  hitTest(sx: number, sy: number, slop = 2): HitTarget {
+  hitTest(sx: number, sy: number, slop = 2): HitTarget<N, E> {
     const hit = this.hitIndex(sx, sy, slop);
     return hit ? this.targetOf(hit.kind, hit.index) : { kind: "background" };
   }
 
   /** What node or edge i is to the host: a node, a group (a super node), an edge or a bundle of edges. */
-  private targetOf(kind: "node" | "edge", index: number): HitTarget {
+  private targetOf(kind: "node" | "edge", index: number): HitTarget<N, E> {
     if (kind === "node") {
       const n = this.nodes[index];
       const group = n.superOf !== null ? this.group(n.superOf) : undefined;
@@ -1260,25 +1369,42 @@ export class GraphEngine {
     return true;
   }
 
-  hoverTarget(): HitTarget | null {
+  hoverTarget(): HitTarget<N, E> | null {
     const h = this.hovered;
     return h ? this.targetOf(h.kind, h.index) : null;
   }
 
   /**
-   * Selects one node, edge (or bundle, by its drawn id) or collapsed group by id, replacing the selection
-   * (null clears).
+   * Selects one node, edge, collapsed group, or bundle (by id or by `{ from, to }` node/group ids),
+   * replacing the selection (`null` clears).
    */
-  setSelected(sel: { kind: "node" | "edge" | "group"; id: string } | null) {
+  setSelected(sel: SelectionTarget | null) {
     if (sel && sel.kind === "node") return this.commitNodes(this.model.has(sel.id) ? [sel.id] : []);
-    if (sel && sel.kind === "edge" && !this.edgeById.has(sel.id)) sel = null;
-    if (sel && sel.kind === "group" && !this.supers.has(sel.id)) sel = null;
+    let next: { kind: "edge" | "group" | "bundle"; id: string } | null = null;
+    if (sel) {
+      if (sel.kind === "group") {
+        if (this.supers.has(sel.id)) next = { kind: "group", id: sel.id };
+      } else if (sel.kind === "bundle") {
+        const id = "id" in sel ? sel.id : bundleId(this.resolveDrawnId(sel.from), this.resolveDrawnId(sel.to));
+        const e = this.edgeById.get(id);
+        if (e && e.bundle && e.bundle.length > 1) next = { kind: "bundle", id: e.id };
+      } else if (sel.kind === "edge") {
+        const e = this.edgeById.get(sel.id);
+        if (e) next = e.bundle && e.bundle.length > 1 ? { kind: "bundle", id: e.id } : { kind: "edge", id: e.id };
+      }
+    }
     const a = this.selected;
-    const same = a === sel || (a !== null && sel !== null && a.kind === sel.kind && a.id === sel.id);
+    const same = a === next || (a !== null && next !== null && a.kind === next.kind && a.id === next.id);
     if (same && this.selectedNodes.size === 0) return;
-    this.selected = sel;
+    this.selected = next;
     this.selectedNodes = new Set();
     this.changedSelection();
+  }
+
+  private resolveDrawnId(id: string): string {
+    if (this.byId.has(id)) return id;
+    if (this.supers.has(id)) return groupSuperId(id);
+    return id;
   }
 
   /**
@@ -1318,13 +1444,13 @@ export class GraphEngine {
     this.onEvent?.({ type: "selection", selection: this.selection() });
   }
 
-  selection(): Selection {
+  selection(): Selection<N, E> {
     const s = this.selected;
     if (!s) return null;
     if (s.kind === "node") {
       const n = this.model.get(s.id);
       if (!n) return null;
-      const nodes: GraphNode[] = [];
+      const nodes: GraphNode<N>[] = [];
       for (const id of this.selectedNodes) {
         const m = this.model.get(id);
         if (m) nodes.push(m.node);
@@ -1341,12 +1467,57 @@ export class GraphEngine {
   }
 
   /** Selects what is under (sx, sy), or clears the selection over the background. */
-  selectAt(sx: number, sy: number, slop = 2): HitTarget {
+  selectAt(sx: number, sy: number, slop = 2): HitTarget<N, E> {
     const hit = this.hitIndex(sx, sy, slop);
     if (!hit) this.setSelected(null);
     else if (hit.kind === "node") this.selectDrawn(hit.index);
-    else this.setSelected({ kind: "edge", id: this.edges[hit.index].id });
+    else this.selectEdgeAt(hit.index);
     return hit ? this.targetOf(hit.kind, hit.index) : { kind: "background" };
+  }
+
+  /**
+   * Extends the selection at (sx, sy) (Shift/Ctrl/⌘-tap): toggles a data node in the multi-selection,
+   * selects a super node/edge/bundle, and leaves the selection unchanged over the background.
+   */
+  extendSelectAt(sx: number, sy: number, slop = 2): HitTarget<N, E> {
+    const hit = this.hitIndex(sx, sy, slop);
+    if (!hit) return { kind: "background" };
+    if (hit.kind === "node") {
+      const n = this.nodes[hit.index];
+      if (n.superOf === null) this.selectNodes([n.id], "toggle");
+      else this.selectDrawn(hit.index);
+    } else {
+      this.selectEdgeAt(hit.index);
+    }
+    return this.targetOf(hit.kind, hit.index);
+  }
+
+  /**
+   * Single-pass hit-test and selection for context menus: keeps multi-selection when right-clicking an
+   * already-selected node (making it primary), selects any other hit target, and keeps selection over background.
+   */
+  selectForContextMenu(sx: number, sy: number, slop = 2): HitTarget<N, E> {
+    const hit = this.hitIndex(sx, sy, slop);
+    if (!hit) return { kind: "background" };
+    if (hit.kind === "node") {
+      const n = this.nodes[hit.index];
+      if (n.superOf !== null) {
+        this.setSelected({ kind: "group", id: n.superOf });
+      } else if (this.isSelected(n.id)) {
+        if (this.selected?.kind !== "node" || this.selected.id !== n.id) this.selectNodes([n.id], "add");
+      } else {
+        this.setSelected({ kind: "node", id: n.id });
+      }
+    } else {
+      this.selectEdgeAt(hit.index);
+    }
+    return this.targetOf(hit.kind, hit.index);
+  }
+
+  private selectEdgeAt(index: number) {
+    const e = this.edges[index];
+    if (!e) return;
+    this.setSelected(e.bundle && e.bundle.length > 1 ? { kind: "bundle", id: e.id } : { kind: "edge", id: e.id });
   }
 
   /** Selects drawn node i: a node of the data, or a collapsed group by its super node. */
@@ -1360,7 +1531,7 @@ export class GraphEngine {
   /** The drawn index of the primary selected node or group, or -1. */
   private selectedIndex(): number {
     const s = this.selected;
-    if (!s || s.kind === "edge") return -1;
+    if (!s || s.kind === "edge" || s.kind === "bundle") return -1;
     return s.kind === "group" ? (this.supers.get(s.id)?.index ?? -1) : this.drawnIndex(s.id);
   }
 
@@ -1403,16 +1574,9 @@ export class GraphEngine {
 
   /**
    * What to emphasize: the hovered node (else the selected one) with its neighbors and edges, or an
-   * edge with its two ends. Null when nothing is in focus.
+   * edge/bundle with its two ends. Null when nothing is in focus.
    */
   focus(): { nodes: Set<number>; edges: Set<number> } | null {
-    const f =
-      this.hovered ??
-      (this.selected
-        ? this.selected.kind !== "edge"
-          ? { kind: "node" as const, index: this.selectedIndex() }
-          : { kind: "edge" as const, index: this.edges.indexOf(this.edgeById.get(this.selected.id)!) }
-        : null);
     if (!this.hovered && this.selectedNodes.size > 1) {
       // Several nodes selected: all of them (or the super nodes of their groups), their neighbors and edges.
       const sel = new Set<number>();
@@ -1421,21 +1585,26 @@ export class GraphEngine {
         if (i >= 0) sel.add(i);
       }
       const nodes = new Set(sel);
-      for (const i of sel) for (const j of this.nodes[i].neighbors) nodes.add(j);
       const edges = new Set<number>();
-      this.edges.forEach((e, i) => {
-        if (sel.has(e.source) || sel.has(e.target)) edges.add(i);
-      });
+      for (const i of sel) {
+        for (const j of this.nodes[i].neighbors) nodes.add(j);
+        const inc = this.drawnIncident[i];
+        if (inc) for (const ei of inc) edges.add(ei);
+      }
       return { nodes, edges };
     }
+    const f =
+      this.hovered ??
+      (this.selected
+        ? this.selected.kind === "edge" || this.selected.kind === "bundle"
+          ? { kind: "edge" as const, index: this.edgeById.get(this.selected.id)?.index ?? -1 }
+          : { kind: "node" as const, index: this.selectedIndex() }
+        : null);
     if (!f || f.index < 0) return null;
     if (f.kind === "node") {
       const nodes = new Set(this.nodes[f.index].neighbors);
       nodes.add(f.index);
-      const edges = new Set<number>();
-      this.edges.forEach((e, i) => {
-        if (e.source === f.index || e.target === f.index) edges.add(i);
-      });
+      const edges = new Set<number>(this.drawnIncident[f.index] ?? []);
       return { nodes, edges };
     }
     const e = this.edges[f.index];
@@ -1446,9 +1615,9 @@ export class GraphEngine {
    * The node nearest the selected one in a direction, for arrow-key navigation. A collapsed group's super
    * node counts (`groupOfSuper` tells it by its id).
    */
-  nearestInDirection(dx: number, dy: number): GraphNode | null {
+  nearestInDirection(dx: number, dy: number): GraphNode<N> | null {
     if (this.nodes.length === 0) return null;
-    const sel = this.nodes[this.selectedIndex()] as EngineNode | undefined;
+    const sel = this.nodes[this.selectedIndex()] as EngineNode<N> | undefined;
     if (!sel) {
       // Start from the node nearest the center of the view.
       const c = this.screenToGraph(this.width / 2, this.height / 2);
@@ -1460,7 +1629,7 @@ export class GraphEngine {
       }
       return best.node;
     }
-    let best: EngineNode | null = null;
+    let best: EngineNode<N> | null = null;
     let bestScore = Infinity;
     for (const n of this.nodes) {
       if (n === sel) continue;
@@ -1479,13 +1648,17 @@ export class GraphEngine {
   // -------------------------------------------------------------------------------------------
   // Dragging and pinning
 
-  /** Starts dragging node `index`. */
   /** Starts dragging a node. When it is one of several selected nodes, they all move with it. */
   dragStart(index: number) {
     const n = this.nodes[index];
     if (!n) return;
+    if (this.dragging >= 0) this.dragEnd();
     this.dragging = index;
-    this.dragWasPinned = n.fx !== null;
+    this.dragWasPinned = n.fx !== null || n.fy !== null;
+    this.dragIndices.clear();
+    this.dragIndices.add(index);
+    this.tempPinned.clear();
+    if (!this.dragWasPinned) this.tempPinned.add(index);
     n.fx = n.x;
     n.fy = n.y;
     this.dragGroup = [];
@@ -1493,7 +1666,10 @@ export class GraphEngine {
       for (const id of this.selectedNodes) {
         const m = this.byId.get(id);
         if (!m || m === n) continue;
-        this.dragGroup.push({ index: m.index, dx: m.x - n.x, dy: m.y - n.y, wasPinned: m.fx !== null });
+        const wasPinned = m.fx !== null || m.fy !== null;
+        this.dragGroup.push({ index: m.index, dx: m.x - n.x, dy: m.y - n.y, wasPinned });
+        this.dragIndices.add(m.index);
+        if (!wasPinned) this.tempPinned.add(m.index);
         m.fx = m.x;
         m.fy = m.y;
       }
@@ -1532,26 +1708,51 @@ export class GraphEngine {
 
   dragEnd() {
     const n = this.nodes[this.dragging];
-    const group = this.dragGroup;
-    if (n && !this.options.stickyDrag) {
-      if (!this.dragWasPinned) n.fx = n.fy = null;
-      for (const g of group) {
-        const m = this.nodes[g.index];
-        if (m && !g.wasPinned) m.fx = m.fy = null;
-      }
-    }
+    this.releaseDragPins(!this.options.stickyDrag);
     if (n) this.draggedChanged();
     this.dragging = -1;
     this.sim.alphaTarget = 0;
     this.dragGroup = [];
+    this.dragIndices.clear();
+    this.tempPinned.clear();
     if (!n) return;
     this.dirty = true;
+  }
+
+  /** Cancels an active drag cleanly during a graph rebuild (without touching `sim.changed` before `setGraph`). */
+  private cancelDrag() {
+    if (this.dragging < 0 && this.dragGroup.length === 0) return;
+    this.releaseDragPins(!this.options.stickyDrag);
+    this.dragging = -1;
+    this.sim.alphaTarget = 0;
+    this.dragGroup = [];
+    this.dragIndices.clear();
+    this.tempPinned.clear();
+  }
+
+  private releaseDragPins(unpinUnsticky: boolean) {
+    if (!unpinUnsticky) return;
+    const n = this.nodes[this.dragging];
+    if (n && !this.dragWasPinned) n.fx = n.fy = null;
+    for (const g of this.dragGroup) {
+      const m = this.nodes[g.index];
+      if (m && !g.wasPinned) m.fx = m.fy = null;
+    }
+  }
+
+  /**
+   * Whether drawn node `i` is genuinely pinned (excludes nodes whose `fx`/`fy` are only set
+   * temporarily while being dragged or co-dragged).
+   */
+  isPinnedIndex(i: number): boolean {
+    const n = this.nodes[i];
+    return !!n && (n.fx !== null || n.fy !== null) && !this.tempPinned.has(i);
   }
 
   /** Pins and their state apply to nodes of the data (hidden ones too) and to super nodes by their ids. */
   isPinned(id: string): boolean {
     const n = this.model.get(id) ?? this.byId.get(id);
-    return !!n && n.fx !== null;
+    return !!n && (n.fx !== null || n.fy !== null);
   }
 
   setPinned(id: string, pinned: boolean) {
@@ -1560,6 +1761,7 @@ export class GraphEngine {
     if (pinned) {
       n.fx = n.x;
       n.fy = n.y;
+      if (this.nodes[n.index] === n) this.tempPinned.delete(n.index);
     } else {
       n.fx = n.fy = null;
       if (this.options.layout === "force") this.sim.reheat(0.3);
@@ -1572,6 +1774,7 @@ export class GraphEngine {
   unpinAll() {
     for (const n of this.modelNodes) n.fx = n.fy = null;
     for (const n of this.nodes) n.fx = n.fy = null;
+    this.tempPinned.clear();
     this.sim.changedAll();
     if (this.options.layout === "force") this.sim.reheat(0.3);
     this.dirty = true;
@@ -1581,12 +1784,12 @@ export class GraphEngine {
   // Inspection
 
   /** A node of the data (members of collapsed groups too). */
-  node(id: string): GraphNode | undefined {
+  node(id: string): GraphNode<N> | undefined {
     return this.model.get(id)?.node;
   }
 
   /** A drawn node: a visible node of the data, or a super node by its id. */
-  engineNode(id: string): EngineNode | undefined {
+  engineNode(id: string): EngineNode<N> | undefined {
     return this.byId.get(id);
   }
 
@@ -1601,61 +1804,99 @@ export class GraphEngine {
     return this.modelDegree.get(id) ?? 0;
   }
 
-  neighborsOf(id: string): GraphNode[] {
-    if (!this.model.has(id)) return [];
+  neighborsOf(id: string): GraphNode<N>[] {
+    const inc = this.modelIncident.get(id);
+    if (!inc) return [];
     const seen = new Set<string>();
-    for (const e of this.modelEdges) {
+    for (const e of inc) {
       if (e.from === id && e.to !== id) seen.add(e.to);
       else if (e.to === id && e.from !== id) seen.add(e.from);
     }
     return [...seen].map((m) => this.model.get(m)!.node);
   }
 
-  edgesOf(id: string): ResolvedEdge[] {
-    return this.modelEdges.filter((e) => e.from === id || e.to === id);
+  edgesOf(id: string): ResolvedEdge<E>[] {
+    const inc = this.modelIncident.get(id);
+    return inc ? inc.slice() : [];
   }
 
   /** The key a node is colored by (a super node: its group, or its members' most common category). */
-  colorKey(n: EngineNode): string {
+  colorKey(n: EngineNode<N>): string {
     return this.options.colorBy === "group" ? (n.superOf ?? n.group ?? "") : n.category;
   }
 
   /** A node's fill: its own color, else its category's (or group's) palette slot. */
-  colorOf(n: EngineNode, palette: readonly string[], other = OTHER): string {
+  colorOf(n: EngineNode<N>, palette: readonly string[], other = OTHER): string {
     if (n.node.color) return n.node.color;
     return this.keyColor(this.colorKey(n), palette, other);
   }
 
   /**
    * Every node's fill (`colorOf`), and the distinct fills sorted, with each node's rank among them, for
-   * batching nodes by color. Kept until the data, `colorBy` or the palette change, so a frame does not
-   * look every node's color up again.
+   * batching nodes by color. Kept until the data, `colorBy` or the palette contents change, so a frame does
+   * not look every node's color up again.
    */
   nodeColors(palette: readonly string[], other = OTHER): NodeColors {
     const c = this.colorCache;
     // `setCapacity` first: a palette of another length gives new slots.
     this.slots.setCapacity(palette.length);
-    if (c && c.palette === palette && c.other === other && c.stamp === this.colorStamp && c.slots === this.slots.version) return c.colors;
+    if (
+      c &&
+      c.other === other &&
+      c.stamp === this.colorStamp &&
+      c.slots === this.slots.version &&
+      sameStringArray(c.palette, palette)
+    ) {
+      return c.colors;
+    }
     const fills = this.nodes.map((n) => this.colorOf(n, palette, other));
     const distinct = [...new Set(fills)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const rankOf = new Map(distinct.map((f, i) => [f, i]));
     const rank = new Uint32Array(fills.length);
     for (let i = 0; i < fills.length; i++) rank[i] = rankOf.get(fills[i])!;
     const colors = { fills, distinct, rank };
-    // The slots' version after the lookups, which may have given slots to keys first seen.
-    this.colorCache = { palette, other, stamp: this.colorStamp, slots: this.slots.version, colors };
+    // Snapshot palette contents and the slots' version after lookups (which may assign new slots).
+    this.colorCache = { palette: Array.from(palette), other, stamp: this.colorStamp, slots: this.slots.version, colors };
     return colors;
   }
 
-  /** Hands the nodes' positions and radii to the painter, unless it has them already. */
+  private getPainterState(painter: NativeGraphPainter): PainterSyncState {
+    let state = this.painterStates.get(painter);
+    if (!state) {
+      state = { edgesVersion: -1, geometryVersion: -1, nodes: null, radiiVersion: -1 };
+      this.painterStates.set(painter, state);
+    }
+    return state;
+  }
+
+  private syncPainterEdges(painter: NativeGraphPainter) {
+    const state = this.getPainterState(painter);
+    if (state.edgesVersion === this.edgesVersion) return;
+    const edges = this.edges;
+    const packed = new Float64Array(edges.length * 5);
+    for (let i = 0, o = 0; i < edges.length; i++, o += 5) {
+      const e = edges[i];
+      packed[o] = e.source;
+      packed[o + 1] = e.target;
+      packed[o + 2] = e.bend;
+      packed[o + 3] = e.self ? 1 : 0;
+      packed[o + 4] = e.loopIndex;
+    }
+    painter.setEdges(new Uint8Array(packed.buffer));
+    state.edgesVersion = this.edgesVersion;
+  }
+
+  /** Hands the nodes' positions and radii (and edges if stale) to `painter`, tracked per painter instance. */
   paintPositions(painter: NativeGraphPainter) {
-    if (this.paintedVersion === this.geometryVersion && this.paintedNodes === this.nodes) return;
+    this.syncPainterEdges(painter);
+    const state = this.getPainterState(painter);
+    if (state.geometryVersion === this.geometryVersion && state.nodes === this.nodes) return;
     // Straight after a Rust tick, with nothing moved in JS since: the tick's own buffer is the positions,
     // and the painter has the radii already.
     const fresh = this.sim.positions;
-    if (fresh && painter.setPositions && this.paintedNodes === this.nodes && this.paintedRadii === this.radiiVersion) {
+    if (fresh && painter.setPositions && state.nodes === this.nodes && state.radiiVersion === this.radiiVersion) {
       painter.setPositions(fresh);
-      this.paintedVersion = this.geometryVersion;
+      state.geometryVersion = this.geometryVersion;
       return;
     }
     const nodes = this.nodes;
@@ -1669,9 +1910,9 @@ export class GraphEngine {
       pos[j + 2] = node.r;
     }
     painter.setNodes(new Uint8Array(pos.buffer));
-    this.paintedVersion = this.geometryVersion;
-    this.paintedNodes = nodes;
-    this.paintedRadii = this.radiiVersion;
+    state.geometryVersion = this.geometryVersion;
+    state.nodes = nodes;
+    state.radiiVersion = this.radiiVersion;
   }
 
   /** The color of a category (or group): its palette slot; nodes without one, and those past the palette's end, share `other`. */
@@ -1684,40 +1925,68 @@ export class GraphEngine {
 
   /**
    * The categories (or groups) shown, in palette order, with their colors and node counts. Members of
-   * collapsed groups count.
+   * collapsed groups count. With `colorBy: "group"`, custom `setGroupLabel` captions are used as `key`.
    */
   legend(palette: readonly string[], other = OTHER): { key: string; color: string; count: number }[] {
-    const counts = new Map<string, { color: string; count: number; slot: number }>();
+    const counts = new Map<string, { label: string; color: string; count: number; slot: number }>();
+    const byGroup = this.options.colorBy === "group";
     this.slots.setCapacity(palette.length);
     for (const n of this.modelNodes) {
-      const key = this.colorKey(n);
-      let entry = counts.get(key);
+      const rawKey = this.colorKey(n);
+      let entry = counts.get(rawKey);
       if (!entry) {
-        const slot = key === "" ? -1 : this.slots.slot(key);
-        entry = { color: slot >= 0 ? palette[slot] : other, count: 0, slot: slot >= 0 ? slot : Infinity };
-        counts.set(key, entry);
+        const slot = rawKey === "" ? -1 : this.slots.slot(rawKey);
+        const label = byGroup && rawKey !== "" ? this.groupLabel(rawKey) : rawKey;
+        entry = { label, color: slot >= 0 ? palette[slot] : other, count: 0, slot: slot >= 0 ? slot : Infinity };
+        counts.set(rawKey, entry);
       }
       entry.count++;
     }
-    return [...counts.entries()]
-      .sort((a, b) => a[1].slot - b[1].slot || naturalCompare(a[0], b[0]))
-      .map(([key, v]) => ({ key, color: v.color, count: v.count }));
+    return [...counts.values()]
+      .sort((a, b) => a.slot - b.slot || naturalCompare(a.label, b.label))
+      .map((v) => ({ key: v.label, color: v.color, count: v.count }));
   }
 }
 
-/** Merges `more` into `data`: nodes and edges by id (later ones win), others kept. */
-export function mergeGraphData<N, E>(data: GraphData<N, E>, more: GraphData<N, E>): GraphData<N, E> {
+/**
+ * Merges `more` into `data`: nodes merge by id (defined fields in `more` win without clobbering existing
+ * fields with `undefined`), edges with explicit `id` merge by id, and parallel id-less edges are preserved.
+ */
+export function mergeGraphData<N, E>(data: GraphDataInput<N, E>, more: GraphDataInput<N, E>): GraphData<N, E> {
   const nodes = new Map<string, GraphNode<N>>();
   for (const n of data.nodes) nodes.set(n.id, n);
-  for (const n of more.nodes) nodes.set(n.id, { ...nodes.get(n.id), ...n });
-  const edgeKey = (e: GraphEdge<E>) => e.id ?? `${e.from}->${e.to}:${e.caption ?? ""}`;
+  for (const n of more.nodes) {
+    const prev = nodes.get(n.id);
+    if (!prev) {
+      nodes.set(n.id, n);
+    } else {
+      const merged: Record<string, unknown> = { ...prev };
+      for (const [k, v] of Object.entries(n)) if (v !== undefined) merged[k] = v;
+      nodes.set(n.id, merged as unknown as GraphNode<N>);
+    }
+  }
   const edges = new Map<string, GraphEdge<E>>();
-  for (const e of data.edges) edges.set(edgeKey(e), e);
-  for (const e of more.edges) edges.set(edgeKey(e), e);
+  const addEdges = (list: readonly GraphEdge<E>[]) => {
+    const parallel = new Map<string, number>();
+    for (const e of list) {
+      let key: string;
+      if (e.id !== undefined) {
+        key = `id:${e.id}`;
+      } else {
+        const base = `${e.from}${SEP}${e.to}${SEP}${e.caption ?? ""}`;
+        const nth = parallel.get(base) ?? 0;
+        parallel.set(base, nth + 1);
+        key = `${SEP}noid:${base}${SEP}${nth}`;
+      }
+      edges.set(key, e);
+    }
+  };
+  addEdges(data.edges);
+  addEdges(more.edges);
   return { nodes: [...nodes.values()], edges: [...edges.values()] };
 }
 
-function newEngineNode(id: string, node: GraphNode): EngineNode {
+function newEngineNode<N>(id: string, node: GraphNode<N>): EngineNode<N> {
   return {
     id,
     index: 0,
@@ -1739,33 +2008,70 @@ function newEngineNode(id: string, node: GraphNode): EngineNode {
   };
 }
 
-/** The center of the nodes that have a position (NaN when none has). */
-function centroid(nodes: EngineNode[]): Pt {
-  let x = 0, y = 0, n = 0;
-  for (const m of nodes) {
-    if (!Number.isFinite(m.x) || !Number.isFinite(m.y)) continue;
-    x += m.x;
-    y += m.y;
-    n++;
-  }
-  return n > 0 ? { x: x / n, y: y / n } : { x: NaN, y: NaN };
-}
-
-/** The category most of the nodes have (the first such in data order on a tie), or "". */
-function majorityCategory(nodes: EngineNode[]): string {
-  const counts = new Map<string, number>();
-  let best = "";
-  let bestCount = 0;
+function computeHubs(nodes: readonly { superOf: string | null; degree: number }[]): { hubDegree: number; maxDegree: number } {
+  // The degrees' median by counting: no sort.
+  let max = 0;
+  let count = 0;
   for (const n of nodes) {
-    if (n.category === "") continue;
-    const c = (counts.get(n.category) ?? 0) + 1;
-    counts.set(n.category, c);
-    if (c > bestCount) {
-      best = n.category;
-      bestCount = c;
+    if (n.superOf !== null) continue;
+    count++;
+    if (n.degree > max) max = n.degree;
+  }
+  const histogram = new Uint32Array(max + 1);
+  for (const n of nodes) if (n.superOf === null) histogram[n.degree]++;
+  let median = 0;
+  for (let d = 0, seen = 0; d <= max; d++) {
+    seen += histogram[d];
+    if (seen * 2 >= count) {
+      median = d;
+      break;
     }
   }
-  return best;
+  const cut = Math.max(3 * Math.max(1, median), max / 4, 3);
+  return { maxDegree: max, hubDegree: max >= cut ? cut : Infinity };
+}
+
+function computeRadii<N>(
+  nodes: readonly { superOf: string | null; members: number; degree: number; node: GraphNode<N>; r: number }[],
+  sizing: NodeSizing,
+) {
+  let maxDeg = 1;
+  for (const n of nodes) if (n.superOf === null && n.degree > maxDeg) maxDeg = n.degree;
+  const biggest = sizing.kind === "fixed" ? sizing.radius : sizing.max;
+  for (const n of nodes) {
+    if (n.superOf !== null) {
+      // A super node: bigger than any node, growing slowly with its member count.
+      n.r = Math.max(1, biggest) * Math.min(2.2, 1.1 + 0.12 * Math.sqrt(n.members));
+      continue;
+    }
+    const own = n.node.size;
+    n.r =
+      own !== undefined && Number.isFinite(own) && own > 0
+        ? own
+        : sizing.kind === "fixed"
+          ? sizing.radius
+          : sizing.min + (sizing.max - sizing.min) * Math.sqrt(n.degree / maxDeg);
+    if (!(n.r > 0)) n.r = 1;
+  }
+}
+
+function sameNodeSizing(a: NodeSizing, b: NodeSizing): boolean {
+  if (a.kind !== b.kind) return false;
+  return a.kind === "fixed"
+    ? a.radius === (b as { kind: "fixed"; radius: number }).radius
+    : a.min === (b as { kind: "degree"; min: number; max: number }).min &&
+        a.max === (b as { kind: "degree"; min: number; max: number }).max;
+}
+
+function sameHierarchical(a: Partial<HierarchicalConfig>, b: Partial<HierarchicalConfig>): boolean {
+  return a.direction === b.direction && a.layerGap === b.layerGap && a.nodeGap === b.nodeGap;
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 function clamp(v: number, lo: number, hi: number) {

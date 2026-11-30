@@ -27,8 +27,17 @@ fn native(registry: &mut Registry) {
     registry.class::<GraphPainter>();
 }
 
-fn f64s(bytes: &[u8]) -> impl Iterator<Item = f64> + '_ {
-    bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+/// Upper bound on node counts accepted across FFI (prevents OOM aborts from `Infinity` / garbage).
+const MAX_NODES: usize = 10_000_000;
+/// Upper bound on node batch counts in `trace_nodes`.
+const MAX_NODE_BATCHES: usize = 65_536;
+/// Upper bound on edge batch counts in `trace_edge_batches` (`255` is the skip sentinel).
+const MAX_EDGE_BATCHES: usize = 254;
+
+#[inline]
+fn read_f64(bytes: &[u8], index: usize) -> f64 {
+    let o = index * 8;
+    f64::from_le_bytes(bytes[o..o + 8].try_into().unwrap())
 }
 
 fn rect(v: &[f64]) -> Result<Rect, String> {
@@ -41,7 +50,7 @@ fn rect(v: &[f64]) -> Result<Rect, String> {
 /// A decimals count as JS gave it (absent, NaN or out of range: the most there are).
 fn decimals(v: Option<&f64>) -> u32 {
     match v {
-        Some(&d) if d >= 0. => (d as u32).min(paint::MAX_DECIMALS),
+        Some(&d) if d.is_finite() && d >= 0. => (d as u32).min(paint::MAX_DECIMALS),
         _ => paint::MAX_DECIMALS,
     }
 }
@@ -54,42 +63,67 @@ pub struct GraphPainter {
     x: Vec<f64>,
     y: Vec<f64>,
     r: Vec<f64>,
+    edge_caps: Vec<(usize, usize)>,
+    node_caps: Vec<usize>,
 }
 
 #[class]
 impl GraphPainter {
     /// A painter with no edges or nodes yet.
     pub fn new() -> Self {
-        GraphPainter { edges: Vec::new(), x: Vec::new(), y: Vec::new(), r: Vec::new() }
+        GraphPainter {
+            edges: Vec::new(),
+            x: Vec::new(),
+            y: Vec::new(),
+            r: Vec::new(),
+            edge_caps: Vec::new(),
+            node_caps: Vec::new(),
+        }
     }
 
     /// The edges, 5 f64 each: source, target, bend, self (1 or 0), loop index.
     pub fn set_edges(&mut self, edges: Vec<u8>) -> Result<(), String> {
-        let v: Vec<f64> = f64s(&edges).collect();
-        if v.len() % 5 != 0 {
+        const STRIDE: usize = 5 * 8;
+        if edges.len() % STRIDE != 0 {
             return Err("an edge is 5 f64".into());
         }
-        self.edges = v
-            .chunks_exact(5)
-            .map(|e| Edge { source: e[0] as u32, target: e[1] as u32, bend: e[2], self_loop: e[3] != 0., loop_index: e[4] as u32 })
-            .collect();
+        let m = edges.len() / STRIDE;
+        self.edges.clear();
+        self.edges.reserve(m);
+        for c in edges.chunks_exact(STRIDE) {
+            let s = read_f64(c, 0);
+            let t = read_f64(c, 1);
+            let bend = read_f64(c, 2);
+            let self_loop = read_f64(c, 3) != 0.;
+            let loop_index = read_f64(c, 4);
+            self.edges.push(Edge {
+                source: if s.is_finite() && s >= 0. && s <= u32::MAX as f64 { s as u32 } else { u32::MAX },
+                target: if t.is_finite() && t >= 0. && t <= u32::MAX as f64 { t as u32 } else { u32::MAX },
+                bend,
+                self_loop,
+                loop_index: if loop_index.is_finite() && loop_index >= 0. { loop_index as u32 } else { 0 },
+            });
+        }
         Ok(())
     }
 
     /// The nodes for this frame, 3 f64 each: x, y, r.
     pub fn set_nodes(&mut self, nodes: Vec<u8>) -> Result<(), String> {
-        let v: Vec<f64> = f64s(&nodes).collect();
-        if v.len() % 3 != 0 {
+        const STRIDE: usize = 3 * 8;
+        if nodes.len() % STRIDE != 0 {
             return Err("a node is 3 f64".into());
         }
-        let n = v.len() / 3;
+        let n = nodes.len() / STRIDE;
         self.x.clear();
         self.y.clear();
         self.r.clear();
-        for c in v.chunks_exact(3) {
-            self.x.push(c[0]);
-            self.y.push(c[1]);
-            self.r.push(c[2]);
+        self.x.reserve(n);
+        self.y.reserve(n);
+        self.r.reserve(n);
+        for c in nodes.chunks_exact(STRIDE) {
+            self.x.push(read_f64(c, 0));
+            self.y.push(read_f64(c, 1));
+            self.r.push(read_f64(c, 2));
         }
         debug_assert_eq!(self.x.len(), n);
         Ok(())
@@ -103,19 +137,22 @@ impl GraphPainter {
         if positions.len() < n * 16 {
             return Err(format!("positions for {n} nodes need {} bytes, not {}", n * 16, positions.len()));
         }
-        let mut v = f64s(&positions);
-        for i in 0..n {
-            self.x[i] = v.next().unwrap();
-            self.y[i] = v.next().unwrap();
+        for (i, c) in positions[..n * 16].chunks_exact(16).enumerate() {
+            self.x[i] = read_f64(c, 0);
+            self.y[i] = read_f64(c, 1);
         }
         Ok(())
     }
 
-    /// The edges' paths, one u8 state per edge (0 dimmed, 1 normal, 2 highlighted, else left out), with
-    /// `style` = x0, y0, x1, y1 (the graph-space view), arrows (1 or 0), arrow length, and optionally the
-    /// most decimals a coordinate gets (0 to 2, default 2). Returns six strings: the lines and arrow heads
-    /// of states 0, 1 and 2.
-    pub fn trace_edges(&self, states: Vec<u8>, style: Vec<f64>) -> Result<Vec<String>, String> {
+    /// The edges' paths in `batches` batches (0..=254): one u8 batch per edge (`0..batches`, 255 or
+    /// `>= batches` leaves it out), with `style` = x0, y0, x1, y1 (the graph-space view), arrows
+    /// (1 or 0), arrow length, and optionally the most decimals a coordinate gets (0 to 2, default 2).
+    /// Returns `batches * 2` strings: `[lines_0, arrows_0, lines_1, arrows_1, ...]`.
+    pub fn trace_edge_batches(&mut self, keys: Vec<u8>, batches: f64, style: Vec<f64>) -> Result<Vec<String>, String> {
+        if !batches.is_finite() || batches < 0. || batches > MAX_EDGE_BATCHES as f64 || batches.fract() != 0. {
+            return Err(format!("batches must be an integer in 0..={MAX_EDGE_BATCHES}, not {batches}"));
+        }
+        let batch_count = batches as usize;
         let view = rect(&style)?;
         let style = EdgeStyle {
             view,
@@ -123,17 +160,47 @@ impl GraphPainter {
             arrow_len: style.get(5).copied().unwrap_or(0.),
             decimals: decimals(style.get(6)),
         };
-        let batches = paint::trace_edges(&self.edges, &states, &self.x, &self.y, &self.r, &style);
-        Ok(batches.into_iter().flat_map(|b| [b.lines, b.arrows]).collect())
+        let out = paint::trace_edge_batches_with_caps(
+            &self.edges,
+            &keys,
+            batch_count,
+            &self.x,
+            &self.y,
+            &self.r,
+            &style,
+            &self.edge_caps,
+        );
+        self.edge_caps.clear();
+        self.edge_caps.extend(out.iter().map(|b| (b.lines.len(), b.arrows.len())));
+        Ok(out.into_iter().flat_map(|b| [b.lines, b.arrows]).collect())
+    }
+
+    /// The edges' paths, one u8 state per edge (0 dimmed, 1 normal, 2 highlighted, else left out), with
+    /// `style` = x0, y0, x1, y1 (the graph-space view), arrows (1 or 0), arrow length, and optionally the
+    /// most decimals a coordinate gets (0 to 2, default 2). Returns six strings: the lines and arrow heads
+    /// of states 0, 1 and 2.
+    pub fn trace_edges(&mut self, states: Vec<u8>, style: Vec<f64>) -> Result<Vec<String>, String> {
+        self.trace_edge_batches(states, 3., style)
     }
 
     /// The nodes' circles in `batches` paths: one u32 batch per node (u32::MAX leaves it out), and the
     /// graph-space view (x0, y0, x1, y1) outside which nodes are left out, then optionally the most
     /// decimals a coordinate gets (0 to 2, default 2).
-    pub fn trace_nodes(&self, keys: Vec<u8>, batches: f64, view: Vec<f64>) -> Result<Vec<String>, String> {
-        let keys: Vec<u32> = keys.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    pub fn trace_nodes(&mut self, keys: Vec<u8>, batches: f64, view: Vec<f64>) -> Result<Vec<String>, String> {
+        if keys.len() % 4 != 0 {
+            return Err("keys must hold u32 values".into());
+        }
+        if !batches.is_finite() || batches < 0. || batches > MAX_NODE_BATCHES as f64 || batches.fract() != 0. {
+            return Err(format!("batches must be an integer in 0..={MAX_NODE_BATCHES}, not {batches}"));
+        }
+        let batch_count = batches as usize;
+        let rect = rect(&view)?;
         let decimals = decimals(view.get(4));
-        Ok(paint::trace_nodes(&keys, batches.clamp(0., 1e6) as usize, &self.x, &self.y, &self.r, &rect(&view)?, decimals))
+        let key_iter = keys.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+        let out = paint::trace_nodes_iter(key_iter, batch_count, &self.x, &self.y, &self.r, &rect, decimals, &self.node_caps);
+        self.node_caps.clear();
+        self.node_caps.extend(out.iter().map(String::len));
+        Ok(out)
     }
 }
 
@@ -149,14 +216,13 @@ const OUT: usize = 6;
 pub struct ForceLayout {
     sim: Simulation,
     nodes: Nodes,
-    out: Vec<u8>,
 }
 
 #[class]
 impl ForceLayout {
     /// An empty layout with nsh-graph's default settings.
     pub fn new() -> Self {
-        ForceLayout { sim: Simulation::default(), nodes: Nodes::default(), out: Vec::new() }
+        ForceLayout { sim: Simulation::default(), nodes: Nodes::default() }
     }
 
     /// The settings, in `ForceConfig`'s order: linkDistance, charge, theta, chargeDistanceMax,
@@ -185,16 +251,21 @@ impl ForceLayout {
     /// The graph's shape for `count` nodes: `links` as u32 pairs (source, target), `groups` one i32 per
     /// node (-1 for none).
     pub fn set_graph(&mut self, count: f64, links: Vec<u8>, groups: Vec<u8>) -> Result<(), String> {
-        let n = count.max(0.) as usize;
+        if !count.is_finite() || count < 0. || count > MAX_NODES as f64 || count.fract() != 0. {
+            return Err(format!("count must be an integer in 0..={MAX_NODES}, not {count}"));
+        }
+        let n = count as usize;
         if links.len() % 8 != 0 {
             return Err("links must hold u32 pairs".into());
         }
-        let pairs: Vec<(u32, u32)> = links
-            .chunks_exact(8)
-            .map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()), u32::from_le_bytes(c[4..8].try_into().unwrap())))
-            .collect();
-        let groups: Vec<i32> = groups.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
-        self.sim.set_graph(n, &pairs, &groups);
+        if groups.len() % 4 != 0 {
+            return Err("groups must hold i32 values".into());
+        }
+        let pairs = links.chunks_exact(8).map(|c| {
+            (u32::from_le_bytes(c[0..4].try_into().unwrap()), u32::from_le_bytes(c[4..8].try_into().unwrap()))
+        });
+        let group_iter = groups.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()));
+        self.sim.set_graph_iter(n, pairs, group_iter);
         self.nodes.resize(n);
         Ok(())
     }
@@ -203,40 +274,38 @@ impl ForceLayout {
     /// vx, vy, fx, fy, r; NaN for a free fx / fy). Returns 6 f64 per node (x, y, vx, vy, fx, fy) and then
     /// the alpha reached.
     pub fn tick(&mut self, state: Vec<u8>, iterations: f64, alpha: f64, alpha_target: f64) -> Result<Vec<u8>, String> {
-        let values = state.len() / 8;
-        if state.len() % 8 != 0 || values % IN != 0 {
+        const STRIDE: usize = IN * 8;
+        if state.len() % STRIDE != 0 {
             return Err(format!("state must hold {IN} f64 per node"));
         }
-        let n = values / IN;
+        let n = state.len() / STRIDE;
         if n != self.nodes.len() {
-            // setGraph was given another count: follow the state, without links past its end.
+            // setGraph was given another count: follow the state; links past n are skipped in apply_links.
             self.nodes.resize(n);
         }
-        let f = |i: usize| f64::from_le_bytes(state[i * 8..i * 8 + 8].try_into().unwrap());
-        for i in 0..n {
-            let b = i * IN;
-            self.nodes.x[i] = f(b);
-            self.nodes.y[i] = f(b + 1);
-            self.nodes.vx[i] = f(b + 2);
-            self.nodes.vy[i] = f(b + 3);
-            self.nodes.fx[i] = f(b + 4);
-            self.nodes.fy[i] = f(b + 5);
-            self.nodes.r[i] = f(b + 6);
+        for (i, c) in state.chunks_exact(STRIDE).enumerate() {
+            self.nodes.x[i] = read_f64(c, 0);
+            self.nodes.y[i] = read_f64(c, 1);
+            self.nodes.vx[i] = read_f64(c, 2);
+            self.nodes.vy[i] = read_f64(c, 3);
+            self.nodes.fx[i] = read_f64(c, 4);
+            self.nodes.fy[i] = read_f64(c, 5);
+            self.nodes.r[i] = read_f64(c, 6);
         }
         self.sim.alpha = alpha;
         self.sim.alpha_target = alpha_target;
-        self.sim.tick(&mut self.nodes, iterations.clamp(0., 10_000.) as u32);
+        let iters = if iterations.is_finite() { iterations.clamp(0., 10_000.) as u32 } else { 0 };
+        self.sim.tick(&mut self.nodes, iters);
 
-        self.out.clear();
-        self.out.reserve((n * OUT + 1) * 8);
+        let mut out = Vec::with_capacity((n * OUT + 1) * 8);
         let nodes = &self.nodes;
         for i in 0..n {
             for v in [nodes.x[i], nodes.y[i], nodes.vx[i], nodes.vy[i], nodes.fx[i], nodes.fy[i]] {
-                self.out.extend_from_slice(&v.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
             }
         }
-        self.out.extend_from_slice(&self.sim.alpha.to_le_bytes());
-        Ok(self.out.clone())
+        out.extend_from_slice(&self.sim.alpha.to_le_bytes());
+        Ok(out)
     }
 
     // ---- The layout keeps the nodes' state between ticks: JS sends what it changed, and gets positions
@@ -245,20 +314,20 @@ impl ForceLayout {
     /// Takes the whole state, 7 f64 per node (x, y, vx, vy, fx, fy, r; NaN for a free fx / fy), and keeps
     /// it for `run`. The node count follows the state.
     pub fn load(&mut self, state: Vec<u8>) -> Result<(), String> {
-        let v: Vec<f64> = f64s(&state).collect();
-        if state.len() % 8 != 0 || v.len() % IN != 0 {
+        const STRIDE: usize = IN * 8;
+        if state.len() % STRIDE != 0 {
             return Err(format!("state must hold {IN} f64 per node"));
         }
-        let n = v.len() / IN;
+        let n = state.len() / STRIDE;
         self.nodes.resize(n);
-        for (i, c) in v.chunks_exact(IN).enumerate() {
-            self.nodes.x[i] = c[0];
-            self.nodes.y[i] = c[1];
-            self.nodes.vx[i] = c[2];
-            self.nodes.vy[i] = c[3];
-            self.nodes.fx[i] = c[4];
-            self.nodes.fy[i] = c[5];
-            self.nodes.r[i] = c[6];
+        for (i, c) in state.chunks_exact(STRIDE).enumerate() {
+            self.nodes.x[i] = read_f64(c, 0);
+            self.nodes.y[i] = read_f64(c, 1);
+            self.nodes.vx[i] = read_f64(c, 2);
+            self.nodes.vy[i] = read_f64(c, 3);
+            self.nodes.fx[i] = read_f64(c, 4);
+            self.nodes.fy[i] = read_f64(c, 5);
+            self.nodes.r[i] = read_f64(c, 6);
         }
         Ok(())
     }
@@ -267,13 +336,14 @@ impl ForceLayout {
     /// velocities stay, or start over at 0 when `reset_velocity` is not 0.
     pub fn update(&mut self, state: Vec<u8>, reset_velocity: f64) -> Result<(), String> {
         const PER: usize = 5;
+        const STRIDE: usize = PER * 8;
         let n = self.nodes.len();
-        if state.len() != n * PER * 8 {
+        if state.len() != n * STRIDE {
             return Err(format!("update takes {PER} f64 for each of {n} nodes"));
         }
         let reset = reset_velocity != 0.;
-        for (i, c) in f64s(&state).collect::<Vec<_>>().chunks_exact(PER).enumerate() {
-            self.set_node(i, c[0], c[1], c[2], c[3], c[4], reset);
+        for (i, c) in state.chunks_exact(STRIDE).enumerate() {
+            self.set_node(i, read_f64(c, 0), read_f64(c, 1), read_f64(c, 2), read_f64(c, 3), read_f64(c, 4), reset);
         }
         Ok(())
     }
@@ -282,13 +352,14 @@ impl ForceLayout {
     /// node count are skipped.
     pub fn patch(&mut self, entries: Vec<u8>) -> Result<(), String> {
         const PER: usize = 6;
-        if entries.len() % (PER * 8) != 0 {
+        const STRIDE: usize = PER * 8;
+        if entries.len() % STRIDE != 0 {
             return Err(format!("a patch entry is {PER} f64"));
         }
-        for c in f64s(&entries).collect::<Vec<_>>().chunks_exact(PER) {
-            let i = c[0];
-            if i >= 0. && (i as usize) < self.nodes.len() {
-                self.set_node(i as usize, c[1], c[2], c[3], c[4], c[5], false);
+        for c in entries.chunks_exact(STRIDE) {
+            let i = read_f64(c, 0);
+            if i.is_finite() && i >= 0. && (i as usize) < self.nodes.len() {
+                self.set_node(i as usize, read_f64(c, 1), read_f64(c, 2), read_f64(c, 3), read_f64(c, 4), read_f64(c, 5), false);
             }
         }
         Ok(())
@@ -296,39 +367,28 @@ impl ForceLayout {
 
     /// Runs `iterations` ticks from `alpha` toward `alphaTarget` on the state kept. Returns 2 f64 per node
     /// (x, y), then the alpha reached, then how many pins the tick moved (it moves the pin of a node whose
-    /// position was not a finite number) and for each 3 f64: index, fx, fy.
+    /// position or pin was not a finite number) and for each 3 f64: index, fx, fy.
     pub fn run(&mut self, iterations: f64, alpha: f64, alpha_target: f64) -> Vec<u8> {
         let n = self.nodes.len();
-        // Pins are moved only by the repair of a bad position, so they are compared only when one was.
-        let bad = (0..n).any(|i| !self.nodes.x[i].is_finite() || !self.nodes.y[i].is_finite());
-        let pins_before = if bad { Some((self.nodes.fx.clone(), self.nodes.fy.clone())) } else { None };
         self.sim.alpha = alpha;
         self.sim.alpha_target = alpha_target;
-        self.sim.tick(&mut self.nodes, iterations.clamp(0., 10_000.) as u32);
+        let iters = if iterations.is_finite() { iterations.clamp(0., 10_000.) as u32 } else { 0 };
+        self.sim.tick(&mut self.nodes, iters);
 
-        let mut moved: Vec<usize> = Vec::new();
-        if let Some((fx, fy)) = pins_before {
-            for i in 0..n {
-                let same = |a: f64, b: f64| a == b || (a.is_nan() && b.is_nan());
-                if !same(fx[i], self.nodes.fx[i]) || !same(fy[i], self.nodes.fy[i]) {
-                    moved.push(i);
-                }
-            }
-        }
-        self.out.clear();
-        self.out.reserve((n * 2 + 2 + moved.len() * 3) * 8);
+        let moved = self.sim.moved_pins();
+        let mut out = Vec::with_capacity((n * 2 + 2 + moved.len() * 3) * 8);
         for i in 0..n {
-            self.out.extend_from_slice(&self.nodes.x[i].to_le_bytes());
-            self.out.extend_from_slice(&self.nodes.y[i].to_le_bytes());
+            out.extend_from_slice(&self.nodes.x[i].to_le_bytes());
+            out.extend_from_slice(&self.nodes.y[i].to_le_bytes());
         }
-        self.out.extend_from_slice(&self.sim.alpha.to_le_bytes());
-        self.out.extend_from_slice(&(moved.len() as f64).to_le_bytes());
-        for i in moved {
+        out.extend_from_slice(&self.sim.alpha.to_le_bytes());
+        out.extend_from_slice(&(moved.len() as f64).to_le_bytes());
+        for &i in moved {
             for v in [i as f64, self.nodes.fx[i], self.nodes.fy[i]] {
-                self.out.extend_from_slice(&v.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
             }
         }
-        std::mem::take(&mut self.out)
+        out
     }
 
     /// The velocities kept, 2 f64 per node (vx, vy).
@@ -367,7 +427,7 @@ mod tests {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
     fn floats(b: &[u8]) -> Vec<f64> {
-        f64s(b).collect()
+        b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
     }
 
     /// A ring of `n` nodes with a chord, node 2 pinned.
@@ -435,15 +495,32 @@ mod tests {
 
     #[test]
     fn a_bad_position_is_repaired_and_its_moved_pin_reported() {
-        let (mut l, mut s) = layout(6);
-        s[2 * IN] = f64::NAN; // node 2 is pinned, at a NaN position
+        let n = 6;
+        // A pinned node with a non-finite pin (while x/y are finite) must be repaired and reported.
+        let (mut l, mut s) = layout(n);
+        s[2 * IN + 4] = f64::INFINITY;
         l.load(bytes(&s)).unwrap();
         let out = floats(&l.run(1., 1., 0.));
-        let n = 6;
         assert!(out[..n * 2].iter().all(|v| v.is_finite()));
-        let moved = out[n * 2 + 1] as usize;
-        if moved > 0 {
-            assert_eq!(out[n * 2 + 2], 2.);
+        assert_eq!(out[n * 2 + 1], 1., "expected exactly 1 moved pin");
+        assert_eq!(out[n * 2 + 2], 2.);
+        assert_eq!(out[n * 2 + 3], out[2 * 2]);
+        assert_eq!(out[n * 2 + 4], out[2 * 2 + 1]);
+
+        // A single free NaN node must be repaired before forces run, without poisoning healthy nodes.
+        let (mut l2, mut s2) = layout(n);
+        for i in 0..n {
+            s2[i * IN] += 1000.;
+            s2[i * IN + 1] += 1000.;
+        }
+        s2[4 * IN] = f64::NAN;
+        l2.load(bytes(&s2)).unwrap();
+        let out2 = floats(&l2.run(1., 1., 0.));
+        assert!(out2[..n * 2].iter().all(|v| v.is_finite()));
+        assert_eq!(out2[n * 2 + 1], 0., "healthy pin should not move");
+        assert_eq!((out2[2 * 2], out2[2 * 2 + 1]), (40., 5.));
+        for i in [0, 1, 3, 5] {
+            assert!(out2[i * 2] > 500. && out2[i * 2 + 1] > 500., "healthy node {i} was poisoned");
         }
     }
 
@@ -457,5 +534,67 @@ mod tests {
         l.update(bytes(&all), 1.).unwrap();
         assert!(floats(&l.velocities()).iter().all(|v| *v == 0.));
         assert!(l.update(bytes(&all[..10]), 0.).is_err());
+    }
+
+    #[test]
+    fn shrinking_state_and_invalid_ffi_inputs_are_handled_safely() {
+        let (mut l, s) = layout(10);
+        let smaller = &s[..4 * IN];
+        let out = floats(&l.tick(bytes(smaller), 3., 1., 0.).unwrap());
+        assert_eq!(out.len(), 4 * OUT + 1);
+        assert!(out.iter().all(|v| v.is_finite() || v.is_nan()));
+        assert!(out[..4 * OUT].chunks_exact(OUT).all(|c| c[0].is_finite() && c[1].is_finite()));
+
+        l.load(bytes(smaller)).unwrap();
+        let ran = floats(&l.run(3., 1., 0.));
+        assert!(ran[..4 * 2].iter().all(|v| v.is_finite()));
+
+        assert!(l.set_graph(f64::INFINITY, Vec::new(), Vec::new()).is_err());
+        assert!(l.set_graph(f64::NAN, Vec::new(), Vec::new()).is_err());
+        assert!(l.set_graph(-1., Vec::new(), Vec::new()).is_err());
+        assert!(l.set_graph(1.5, Vec::new(), Vec::new()).is_err());
+        assert!(l.set_graph(2., vec![0u8; 4], Vec::new()).is_err());
+        assert!(l.set_graph(2., Vec::new(), vec![0u8; 3]).is_err());
+
+        // Overflow / sparse group IDs must not panic or OOM.
+        let bad_groups: Vec<u8> = [i32::MAX, 500_000_000i32, -10i32, 0i32].into_iter().flat_map(i32::to_le_bytes).collect();
+        l.set_graph(4., Vec::new(), bad_groups).unwrap();
+        l.load(bytes(smaller)).unwrap();
+        let ran2 = floats(&l.run(2., 1., 0.));
+        assert!(ran2[..4 * 2].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn painter_validates_inputs_and_traces_edge_batches() {
+        let mut p = GraphPainter::new();
+        assert!(p.set_edges(vec![0u8; 41]).is_err());
+        assert!(p.set_nodes(vec![0u8; 25]).is_err());
+        assert!(p.trace_nodes(vec![0u8; 3], 1., vec![0., 0., 10., 10.]).is_err());
+        assert!(p.trace_nodes(Vec::new(), f64::NAN, vec![0., 0., 10., 10.]).is_err());
+        assert!(p.trace_nodes(Vec::new(), 1e9, vec![0., 0., 10., 10.]).is_err());
+        assert!(p.trace_edge_batches(Vec::new(), 255., vec![0., 0., 10., 10.]).is_err());
+        assert!(p.trace_edge_batches(Vec::new(), -1., vec![0., 0., 10., 10.]).is_err());
+        assert!(p.trace_edge_batches(Vec::new(), f64::NAN, vec![0., 0., 10., 10.]).is_err());
+
+        p.set_nodes(bytes(&[0., 0., 10., 100., 0., 10., 50., 80., 10.])).unwrap();
+        p.set_edges(bytes(&[
+            0., 1., 0., 0., 0.,
+            1., 2., 0., 0., 0.,
+            2., 0., 12., 0., 0.,
+            0., 0., 0., 1., 0.,
+        ]))
+        .unwrap();
+        let style = vec![-200., -200., 200., 200., 1., 8., 2.];
+        let b1 = p.trace_edge_batches(vec![0, 3, 4, 255], 5., style.clone()).unwrap();
+        let b2 = p.trace_edge_batches(vec![0, 3, 4, 255], 5., style.clone()).unwrap();
+        assert_eq!(b1, b2);
+        assert_eq!(b1.len(), 10);
+        assert!(!b1[0].is_empty() && !b1[1].is_empty());
+        assert!(b1[2].is_empty() && b1[4].is_empty());
+        assert!(!b1[6].is_empty() && !b1[8].is_empty());
+
+        let legacy = p.trace_edges(vec![0, 1, 2, 255], style.clone()).unwrap();
+        let batched = p.trace_edge_batches(vec![0, 1, 2, 255], 3., style).unwrap();
+        assert_eq!(batched, legacy);
     }
 }

@@ -29,6 +29,8 @@ export interface NativeForceLayout {
   run?(iterations: number, alpha: number, alphaTarget: number): Uint8Array;
   /** vx, vy per node. */
   velocities?(): Uint8Array;
+  /** Frees the Rust value early (optional; only on native instances). */
+  dispose?(): void;
 }
 
 /** What `nsh-graph/native`'s `GraphPainter` offers: edges and nodes traced as SVG path data. */
@@ -39,15 +41,23 @@ export interface NativeGraphPainter {
   setPositions?(positions: Uint8Array): void;
   /** `style`: x0, y0, x1, y1, arrows (1 or 0), arrow length, then optionally decimals (0 to 2, default 2). */
   traceEdges(states: Uint8Array, style: number[]): string[];
+  /**
+   * Traces edges into `batches` arbitrary batches in one pass: one u8 batch per edge (`0..batches`,
+   * `255` or `>= batches` skips it), `style` = x0, y0, x1, y1, arrows (1 or 0), arrow length, and
+   * optionally decimals (0 to 2, default 2). Returns `batches * 2` strings: `[lines_0, arrows_0, ...]`.
+   */
+  traceEdgeBatches?(keys: Uint8Array, batches: number, style: number[]): string[];
   /** `view`: x0, y0, x1, y1, then optionally decimals (0 to 2, default 2). */
   traceNodes(keys: Uint8Array, batches: number, view: number[]): string[];
+  /** Frees the Rust value early (optional; only on native instances). */
+  dispose?(): void;
 }
 
 /** The module `nsh-graph/native` exports. */
 export interface NativeBackend {
-  ForceLayout: new () => NativeForceLayout;
+  readonly ForceLayout: new () => NativeForceLayout;
   /** Optional, so a backend with the layout alone still works. */
-  GraphPainter?: new () => NativeGraphPainter;
+  readonly GraphPainter?: new () => NativeGraphPainter;
 }
 
 let backend: NativeBackend | null = null;

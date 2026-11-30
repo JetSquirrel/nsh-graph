@@ -24,4 +24,4 @@ nsh-core = "0.7.0"
 
 [profile.dev]
 # The layout runs every frame: even debug builds need it optimized.
-opt-level = 2
+opt-level = 3

@@ -64,6 +64,18 @@ type Obj = Record<string | symbol, unknown>;
 const isObject = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 /** Results nest a few levels; this only stops a pathological input from overflowing the stack. */
 const MAX_DEPTH = 100;
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function safeSet(target: Obj, key: string, value: unknown) {
+  if (UNSAFE_KEYS.has(key)) return;
+  target[key] = value;
+}
+
+function safeCopyObject(v: Obj): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) safeSet(out, k, x);
+  return out;
+}
 
 function idOf(v: unknown): string | undefined {
   if (typeof v === "string") return v;
@@ -147,7 +159,7 @@ export function fromOpenCypher(result: unknown, mapping: NeptuneMapping = {}): N
     if (!isObject(v)) return;
     const kind = v["~entityType"];
     const id = idOf(v["~id"]);
-    const properties = isObject(v["~properties"]) ? (v["~properties"] as Record<string, unknown>) : {};
+    const properties = isObject(v["~properties"]) ? safeCopyObject(v["~properties"]) : {};
     if (id !== undefined && (kind === "node" || (kind === undefined && Array.isArray(v["~labels"])))) {
       const labels = Array.isArray(v["~labels"]) ? v["~labels"].filter((l): l is string => typeof l === "string") : [];
       c.node({ id, labels, properties });
@@ -172,9 +184,9 @@ export function fromOpenCypher(result: unknown, mapping: NeptuneMapping = {}): N
 const KIND = Symbol("graphson");
 
 /** GraphSON 2/3 without its type wrappers (`{"@type": "g:Int64", "@value": 1}` → 1); vertices, edges, paths and properties marked. */
-function untype(v: unknown, depth = 0): unknown {
+function untype(v: unknown, maps: WeakSet<Obj>, depth = 0): unknown {
   if (depth > MAX_DEPTH) return undefined;
-  if (Array.isArray(v)) return v.map((x) => untype(x, depth + 1));
+  if (Array.isArray(v)) return v.map((x) => untype(x, maps, depth + 1));
   if (!isObject(v)) return v;
   const type = v["@type"];
   if (typeof type === "string" && "@value" in v) {
@@ -183,51 +195,88 @@ function untype(v: unknown, depth = 0): unknown {
     switch (type) {
       case "g:List":
       case "g:Set":
-        return list.map((x) => untype(x, depth + 1));
+        return list.map((x) => untype(x, maps, depth + 1));
       case "g:BulkSet":
         // [item, count, item, count, ...]: each item once.
-        return list.filter((_, i) => i % 2 === 0).map((x) => untype(x, depth + 1));
+        return list.filter((_, i) => i % 2 === 0).map((x) => untype(x, maps, depth + 1));
       case "g:Map": {
         // [key, value, key, value, ...]. Keys that aren't text (a vertex, from group().by()) keep the pairs.
         const pairs: [unknown, unknown][] = [];
-        for (let i = 0; i + 1 < list.length; i += 2) pairs.push([untype(list[i], depth + 1), untype(list[i + 1], depth + 1)]);
+        for (let i = 0; i + 1 < list.length; i += 2) pairs.push([untype(list[i], maps, depth + 1), untype(list[i + 1], maps, depth + 1)]);
         if (!pairs.every(([k]) => typeof k === "string" || typeof k === "number")) return pairs;
-        return Object.fromEntries(pairs);
+        const out: Obj = {};
+        for (const [k, val] of pairs) safeSet(out, String(k), val);
+        maps.add(out);
+        return out;
       }
       case "g:Vertex":
       case "g:Edge":
       case "g:Path":
       case "g:VertexProperty":
       case "g:Property": {
-        const plain = untype(value, depth + 1);
+        const plain = untype(value, maps, depth + 1);
         return isObject(plain) ? { ...plain, [KIND]: type } : plain;
       }
       case "g:Traverser":
-        return untype(isObject(value) ? value.value : value, depth + 1);
+        return untype(isObject(value) ? value.value : value, maps, depth + 1);
       default:
         // Numbers, dates, UUIDs, T and Direction tokens: their value.
-        return untype(value, depth + 1);
+        return untype(value, maps, depth + 1);
     }
   }
   const out: Obj = {};
-  for (const [k, x] of Object.entries(v)) out[k] = untype(x, depth + 1);
+  for (const [k, x] of Object.entries(v)) safeSet(out, k, untype(x, maps, depth + 1));
   return out;
 }
 
+const VERTEX_PROP_KEYS = new Set(["id", "value", "label", "properties"]);
+const EDGE_PROP_KEYS = new Set(["key", "value"]);
+
+/** Whether `p` is a GraphSON VertexProperty or Property wrapper (typed or untyped). */
+function isGraphSonProperty(p: unknown, maps: WeakSet<Obj>): p is Obj {
+  if (!isObject(p)) return false;
+  const kind = p[KIND];
+  if (kind === "g:VertexProperty" || kind === "g:Property") return true;
+  if (maps.has(p) || !("value" in p)) return false;
+  const keys = Object.keys(p);
+  if ("id" in p && keys.every((k) => VERTEX_PROP_KEYS.has(k))) return true;
+  if ("key" in p && keys.length === 2 && keys.every((k) => EDGE_PROP_KEYS.has(k))) return true;
+  return false;
+}
+
+/** Whether an untyped object looks like a standalone GraphSON VertexProperty (`{id, value, label, properties?}`). */
+function isUntypedVertexProperty(v: Obj, maps: WeakSet<Obj>): boolean {
+  if (maps.has(v) || !("value" in v) || !("id" in v) || typeof v.label !== "string") return false;
+  if (v.label.includes("::")) return false;
+  return Object.keys(v).every((k) => VERTEX_PROP_KEYS.has(k));
+}
+
+/** Whether an untyped object's `properties` map holds GraphSON property wrappers (rather than a user map property). */
+function isGraphSonPropertyContainer(props: Obj, maps: WeakSet<Obj>): boolean {
+  const vals = Object.values(props);
+  if (vals.length === 0) return true;
+  return vals.every((p) => (Array.isArray(p) ? p.length > 0 && p.every((item) => isGraphSonProperty(item, maps)) : isGraphSonProperty(p, maps)));
+}
+
 /** A property as GraphSON gives it: `{key, value}`, `{id, value, label}` or the value itself. */
-const valueOf = (p: unknown) => (isObject(p) && "value" in p ? p.value : p);
+const valueOf = (p: unknown, maps: WeakSet<Obj>) => (isGraphSonProperty(p, maps) ? p.value : p);
 
 /** An element's properties: GraphSON's `properties` (lists of vertex properties, or edge properties), else its other keys (`elementMap()`, `valueMap(true)`). */
-function propertiesOf(v: Obj, skip: readonly string[]): Record<string, unknown> {
+function propertiesOf(v: Obj, skip: readonly string[], fromElementMap: boolean, maps: WeakSet<Obj>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const props = v.properties;
-  if (isObject(props)) {
-    for (const [k, p] of Object.entries(props)) out[k] = Array.isArray(p) ? (p.length === 1 ? valueOf(p[0]) : p.map(valueOf)) : valueOf(p);
+  const isExplicitGraphSon =
+    v[KIND] === "g:Vertex" || v[KIND] === "g:Edge" || v.type === "vertex" || v.type === "edge" || ("outV" in v && "inV" in v);
+  const hasSiblingKeys = Object.keys(v).some((k) => k !== "properties" && !skip.includes(k));
+  if (!fromElementMap && isObject(props) && (isExplicitGraphSon || (!hasSiblingKeys && isGraphSonPropertyContainer(props, maps)))) {
+    for (const [k, p] of Object.entries(props)) {
+      safeSet(out, k, Array.isArray(p) ? (p.length === 1 ? valueOf(p[0], maps) : p.map((item) => valueOf(item, maps))) : valueOf(p, maps));
+    }
     return out;
   }
   for (const [k, p] of Object.entries(v)) {
     if (skip.includes(k)) continue;
-    out[k] = Array.isArray(p) && p.length === 1 ? p[0] : p;
+    safeSet(out, k, Array.isArray(p) && p.length === 1 ? p[0] : p);
   }
   return out;
 }
@@ -241,6 +290,7 @@ const labelsOf = (label: unknown) => (typeof label === "string" && label !== "" 
  */
 export function fromGremlin(result: unknown, mapping: NeptuneMapping = {}): NeptuneGraph {
   const c = new Collector(mapping);
+  const maps = new WeakSet<Obj>();
   const visit = (v: unknown, depth: number) => {
     if (depth > MAX_DEPTH) return;
     if (Array.isArray(v)) {
@@ -260,7 +310,7 @@ export function fromGremlin(result: unknown, mapping: NeptuneMapping = {}): Nept
       const from = idOf(isObject(v.outV) ? v.outV.id : v.outV);
       const to = idOf(isObject(v.inV) ? v.inV.id : v.inV);
       if (from === undefined || to === undefined) return;
-      const properties = propertiesOf(v, ["id", "label", "type", "inV", "outV", "inVLabel", "outVLabel"]);
+      const properties = propertiesOf(v, ["id", "label", "type", "inV", "outV", "inVLabel", "outVLabel"], false, maps);
       c.edge({ id, type: typeof v.label === "string" ? v.label : "", from, to, properties }, text(v.outVLabel), text(v.inVLabel));
       return;
     }
@@ -269,22 +319,33 @@ export function fromGremlin(result: unknown, mapping: NeptuneMapping = {}): Nept
       const from = idOf(v.OUT.id);
       const to = idOf(v.IN.id);
       if (from === undefined || to === undefined) return;
-      c.edge({ id, type: v.label, from, to, properties: propertiesOf(v, ["id", "label", "IN", "OUT"]) }, text(v.OUT.label), text(v.IN.label));
+      c.edge({ id, type: v.label, from, to, properties: propertiesOf(v, ["id", "label", "IN", "OUT"], true, maps) }, text(v.OUT.label), text(v.IN.label));
       return;
     }
-    // A vertex, or a vertex's elementMap(); a vertex property ({id, value, label}) on its own is not one.
-    if (id !== undefined && (kind === "g:Vertex" || (kind === undefined && typeof v.label === "string" && !("value" in v)))) {
-      c.node({ id, labels: labelsOf(v.label), properties: propertiesOf(v, ["id", "label", "type"]) });
+    // A vertex, or a vertex's elementMap(); a standalone untyped vertex property ({id, value, label}) is not one.
+    if (id !== undefined && (kind === "g:Vertex" || (kind === undefined && typeof v.label === "string" && !isUntypedVertexProperty(v, maps)))) {
+      c.node({ id, labels: labelsOf(v.label), properties: propertiesOf(v, ["id", "label", "type"], maps.has(v), maps) });
       return;
     }
     for (const x of Object.values(v)) visit(x, depth + 1);
   };
-  visit(untype(result), 0);
+  visit(untype(result, maps), 0);
   return c.graph();
 }
 
 // ---------------------------------------------------------------------------------------------
 // Client
+
+/** Per-query request options (e.g. cancellation via `AbortSignal`). */
+export interface NeptuneRequestOptions {
+  signal?: AbortSignal;
+}
+
+/** A fetch implementation compatible with `createNeptuneClient`. */
+export type NeptuneFetch = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
 export interface NeptuneClientOptions extends NeptuneMapping {
   /**
@@ -305,20 +366,20 @@ export interface NeptuneClientOptions extends NeptuneMapping {
   /** Extra request headers (sent unsigned). */
   headers?: Record<string, string>;
   /** The `fetch` to use. Default: the global one. */
-  fetch?: (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+  fetch?: NeptuneFetch;
 }
 
 export interface NeptuneClient {
   /** Runs an openCypher query and returns the nodes and relationships in its results. */
-  openCypher(query: string, parameters?: Record<string, unknown>): Promise<NeptuneGraph>;
+  openCypher(query: string, parameters?: Record<string, unknown>, options?: NeptuneRequestOptions): Promise<NeptuneGraph>;
   /** Runs a Gremlin query (Neptune Database) and returns the vertices and edges in its results. */
-  gremlin(query: string): Promise<NeptuneGraph>;
+  gremlin(query: string, options?: NeptuneRequestOptions): Promise<NeptuneGraph>;
   /** A node with its neighbors and the relationships to them (openCypher), at most `limit` of them: for `onNodeActivate`. */
-  neighbors(id: string, limit?: number): Promise<NeptuneGraph>;
+  neighbors(id: string, limit?: number, options?: NeptuneRequestOptions): Promise<NeptuneGraph>;
   /** Runs an openCypher query and returns the response body as is (for tables, counts, aggregates). */
-  openCypherJson(query: string, parameters?: Record<string, unknown>): Promise<unknown>;
+  openCypherJson(query: string, parameters?: Record<string, unknown>, options?: NeptuneRequestOptions): Promise<unknown>;
   /** Runs a Gremlin query and returns the response body as is. */
-  gremlinJson(query: string): Promise<unknown>;
+  gremlinJson(query: string, options?: NeptuneRequestOptions): Promise<unknown>;
 }
 
 /** A request Neptune refused or failed: its HTTP status, Neptune's error code (`MalformedQueryException`…) and message. */
@@ -334,65 +395,118 @@ export class NeptuneError extends Error {
   }
 }
 
+/** Merges header maps case-insensitively (later sources win, keeping the winning casing). */
+function mergeHeaders(...sources: (Record<string, string> | undefined)[]): Record<string, string> {
+  const byLower = new Map<string, [string, string]>();
+  for (const src of sources) {
+    if (!src) continue;
+    for (const [k, v] of Object.entries(src)) byLower.set(k.toLowerCase(), [k, v]);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of byLower.values()) out[k] = v;
+  return out;
+}
+
 /** Neptune's HTTPS endpoints: openCypher and Gremlin queries in, graph data out. */
 export function createNeptuneClient(options: NeptuneClientOptions): NeptuneClient {
   const endpoint = options.endpoint.replace(/\/+$/, "");
   const analytics = options.kind === "analytics";
 
-  const send = async (path: string, body: string, contentType: string, accept: string, extra: Record<string, string> = {}) => {
+  const send = async (
+    path: string,
+    body: string,
+    contentType: string,
+    accept: string,
+    extra: Record<string, string> = {},
+    reqOptions?: NeptuneRequestOptions,
+  ) => {
     const url = endpoint + path;
-    const headers: Record<string, string> = { "Content-Type": contentType, Accept: accept, ...extra, ...options.headers };
+    let headers = mergeHeaders({ "Content-Type": contentType, Accept: accept }, extra, options.headers);
     if (options.iam) {
-      // Signed: the host, the time and the body. The other headers go unsigned, so nothing that rewrites them on
-      // the way (a charset added to Content-Type, say) breaks the signature.
+      // Signed: host, time, body, and any request-specific headers (e.g. Neptune Analytics' graphIdentifier).
+      // Other headers go unsigned, so nothing that rewrites them on the way (a charset on Content-Type, say) breaks the signature.
       const { region, credentials } = options.iam;
       const creds = typeof credentials === "function" ? await credentials() : credentials;
-      Object.assign(headers, await signRequest({ method: "POST", url, body }, { region, service: analytics ? "neptune-graph" : "neptune-db", credentials: creds }));
+      const extraKeys = Object.keys(extra);
+      let signedExtra: Record<string, string> | undefined;
+      if (extraKeys.length > 0) {
+        signedExtra = {};
+        const wanted = new Set(extraKeys.map((k) => k.toLowerCase()));
+        for (const [hk, hv] of Object.entries(headers)) {
+          if (wanted.has(hk.toLowerCase())) signedExtra[hk] = hv;
+        }
+      }
+      const authHeaders = await signRequest(
+        { method: "POST", url, body, ...(signedExtra ? { headers: signedExtra } : {}) },
+        { region, service: analytics ? "neptune-graph" : "neptune-db", credentials: creds },
+      );
+      headers = mergeHeaders(headers, authHeaders);
     }
-    const res = options.fetch ? await options.fetch(url, { method: "POST", headers, body }) : await fetch(url, { method: "POST", headers, body });
+    const init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal } = {
+      method: "POST",
+      headers,
+      body,
+      ...(reqOptions?.signal !== undefined ? { signal: reqOptions.signal } : {}),
+    };
+    const res = options.fetch ? await options.fetch(url, init) : await fetch(url, init);
     const raw = await res.text();
     let json: unknown = raw;
-    try {
-      json = raw === "" ? null : JSON.parse(raw);
-    } catch {
-      // Not JSON (a proxy's error page, say): keep the text.
+    let parseError: unknown = null;
+    if (raw === "") {
+      json = null;
+    } else {
+      try {
+        json = JSON.parse(raw);
+      } catch (e) {
+        // Not JSON (a proxy's error page, say): keep the text for !res.ok or report InvalidJsonResponse for res.ok.
+        parseError = e;
+      }
     }
     if (!res.ok) {
       const err = isObject(json) ? json : {};
-      const message = text(err.detailedMessage) ?? text(err.message) ?? (typeof json === "string" && json ? json : `HTTP ${res.status}`);
-      throw new NeptuneError(res.status, text(err.code), message, json);
+      const code = text(err.code) ?? text(err.__type);
+      const message =
+        text(err.detailedMessage) ??
+        text(err.message) ??
+        text(err.Message) ??
+        (typeof json === "string" && json ? json : `HTTP ${res.status}`);
+      throw new NeptuneError(res.status, code, message, json);
+    }
+    if (parseError !== null) {
+      const detail = parseError instanceof Error ? parseError.message : String(parseError);
+      throw new NeptuneError(res.status, "InvalidJsonResponse", `Invalid JSON response (HTTP ${res.status}): ${detail}`, raw);
     }
     return json;
   };
 
-  const openCypherJson = (query: string, parameters?: Record<string, unknown>) => {
+  const openCypherJson = (query: string, parameters?: Record<string, unknown>, reqOptions?: NeptuneRequestOptions) => {
     if (analytics) {
       // Neptune Analytics' ExecuteQuery: a JSON body, the graph named in a header.
       const graphId = options.graphId ?? new URL(endpoint).hostname.split(".")[0];
       const body = JSON.stringify(parameters ? { query, language: "OPEN_CYPHER", parameters } : { query, language: "OPEN_CYPHER" });
-      return send("/queries", body, "application/json", "application/json", { graphIdentifier: graphId });
+      return send("/queries", body, "application/json", "application/json", { graphIdentifier: graphId }, reqOptions);
     }
     const form = new URLSearchParams({ query });
     if (parameters) form.set("parameters", JSON.stringify(parameters));
-    return send("/openCypher", form.toString(), "application/x-www-form-urlencoded", "application/json");
+    return send("/openCypher", form.toString(), "application/x-www-form-urlencoded", "application/json", {}, reqOptions);
   };
 
-  const gremlinJson = (query: string) => {
+  const gremlinJson = (query: string, reqOptions?: NeptuneRequestOptions) => {
     if (analytics) return Promise.reject(new Error("Neptune Analytics runs openCypher, not Gremlin"));
     // Neptune recommends untyped GraphSON 3 over HTTP; fromGremlin reads the typed forms too.
-    return send("/gremlin", JSON.stringify({ gremlin: query }), "application/json", "application/vnd.gremlin-v3.0+json;types=false");
+    return send("/gremlin", JSON.stringify({ gremlin: query }), "application/json", "application/vnd.gremlin-v3.0+json;types=false", {}, reqOptions);
   };
 
   return {
     openCypherJson,
     gremlinJson,
-    openCypher: async (query, parameters) => fromOpenCypher(await openCypherJson(query, parameters), options),
-    gremlin: async (query) => fromGremlin(await gremlinJson(query), options),
-    neighbors: async (id, limit = 100) => {
+    openCypher: async (query, parameters, reqOptions) => fromOpenCypher(await openCypherJson(query, parameters, reqOptions), options),
+    gremlin: async (query, reqOptions) => fromGremlin(await gremlinJson(query, reqOptions), options),
+    neighbors: async (id, limit = 100, reqOptions) => {
       const n = Math.max(1, Math.min(10_000, Math.floor(limit)));
       if (!Number.isFinite(n)) throw new RangeError(`limit must be a number, not ${limit}`);
       // OPTIONAL MATCH: a node without relationships still comes back.
-      const data = await openCypherJson(`MATCH (n) WHERE id(n) = $id OPTIONAL MATCH (n)-[r]-(m) RETURN n, r, m LIMIT ${n}`, { id });
+      const data = await openCypherJson(`MATCH (n) WHERE id(n) = $id OPTIONAL MATCH (n)-[r]-(m) RETURN n, r, m LIMIT ${n}`, { id }, reqOptions);
       return fromOpenCypher(data, options);
     },
   };
