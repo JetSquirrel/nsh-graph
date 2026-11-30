@@ -121,35 +121,50 @@ square grids from 20 × 20 to 400 × 400, each about 1.5× the size of the one b
 links (1,160 to 479,200). A tab is frozen when it doesn't respond for 10 s. Chrome's CPU is throttled 4×.
 `perf/sizes.test.ts` runs the same grids through nsh-graph, with the TypeScript layout and with the Rust backend.
 
-NSH doesn't wait 10 s. It stops any single call into JS that runs past **2 s**. So a size counts as drawn here
-when each call the view makes stays under that limit: loading the data, one layout step (the worst of the first
-five, the hottest), and one frame drawn at fit zoom into a 1280 × 800 canvas. The machine is the same Windows
-Server VM, with no throttling. Each size was measured once.
+NSH doesn't wait 10 s. It stops any single call into JS that runs past **2 s**, and it caps the JS heap at
+**256 MB**. So a size counts as drawn here when it fits in that memory and each call the view makes stays under
+2 s:
 
-| Grid | Nodes + links | TS load | TS step | TS frame | Rust load | Rust step | Rust frame |
+- **Load:** the data loads as `GraphView` loads a large graph, a slice of about 40 ms at a time
+  (`GraphEngine.setDataAsync`). "Load" is the longest the app went without a turn of the event loop, and
+  "total" is the whole load.
+- **Step:** the worst of the first five layout steps, which are the hottest.
+- **Frame:** one frame drawn at fit zoom into a 1280 × 800 canvas.
+
+The machine is the same Windows Server VM, with no throttling. Each size was measured once.
+
+| Grid | Nodes + links | TS load (total) | TS step | TS frame | Rust load (total) | Rust step | Rust frame |
 |---|---|---|---|---|---|---|---|
-| 20 × 20 | 1,160 | 85 ms | 15 ms | 13 ms | 35 ms | 1 ms | 2 ms |
-| 30 × 30 | 2,640 | 110 ms | 29 ms | 12 ms | 81 ms | 2 ms | 4 ms |
-| 44 × 44 | 5,720 | 180 ms | 61 ms | 14 ms | 132 ms | 4 ms | 6 ms |
-| 66 × 66 | 12,936 | 172 ms | 139 ms | 33 ms | 237 ms | 9 ms | 15 ms |
-| 99 × 99 | 29,205 | 455 ms | 328 ms | 72 ms | 485 ms | 20 ms | 35 ms |
-| 121 × 121 | 43,681 | 670 ms | 522 ms | 111 ms | 712 ms | 34 ms | 51 ms |
-| 147 × 147 | 64,533 | 1,019 ms | 774 ms | 158 ms | 1,073 ms | 56 ms | 82 ms |
-| **180 × 180** | **96,840** | 1,573 ms | 1,234 ms | 243 ms | 1,681 ms | 82 ms | 119 ms |
-| 220 × 220 | 145,200 | **stopped** | | | **stopped** | | |
+| 20 × 20 | 1,160 | 80 ms (80 ms) | 14 ms | 12 ms | 55 ms (57 ms) | 2 ms | 2 ms |
+| 30 × 30 | 2,640 | 112 ms (112 ms) | 28 ms | 13 ms | 89 ms (91 ms) | 2 ms | 3 ms |
+| 44 × 44 | 5,720 | 143 ms (184 ms) | 57 ms | 15 ms | 89 ms (138 ms) | 5 ms | 5 ms |
+| 66 × 66 | 12,936 | 53 ms (175 ms) | 141 ms | 32 ms | 71 ms (261 ms) | 11 ms | 16 ms |
+| 99 × 99 | 29,205 | 87 ms (480 ms) | 329 ms | 76 ms | 97 ms (556 ms) | 20 ms | 39 ms |
+| 121 × 121 | 43,681 | 65 ms (686 ms) | 577 ms | 112 ms | 100 ms (805 ms) | 33 ms | 55 ms |
+| 147 × 147 | 64,533 | 96 ms (1.1 s) | 785 ms | 162 ms | 117 ms (1.2 s) | 52 ms | 81 ms |
+| 180 × 180 | 96,840 | 123 ms (1.7 s) | 1,277 ms | 249 ms | 141 ms (1.9 s) | 83 ms | 125 ms |
+| 220 × 220 | 144,760 | **out of memory** | | | 211 ms (2.7 s) | 121 ms | 182 ms |
+| 269 × 269 | 216,545 | | | | **out of memory** | | |
+
+The smallest grids finish within their first slice, so their "load" equals the total. In an app, `GraphView`
+loads graphs of up to 20,000 nodes + links in one call, as before, and slices only larger ones.
 
 What it shows:
 
-- **Both backends draw up to 96,840 nodes + links.** At 145,200, loading the data alone runs past 2 s and NSH
-  stops it. Loading is the limit for both backends, because building the view's model of the graph (indexes,
-  edge geometry, colors) runs in TypeScript even with the Rust backend. Spreading that work over several turns
-  of the event loop would move the limit up to wherever a single step or frame passes 2 s.
+- **The Rust backend draws up to 144,760 nodes + links, and TypeScript up to 96,840.** Both stop on memory, not
+  time. Loading in slices keeps the app answering, with no pause over 211 ms, and the next size up runs out of
+  NSH's 256 MB heap. The TypeScript layout keeps its own per-node state in JS, so it runs out one size earlier.
+  Before loading was sliced, both stopped at 96,840, because the load ran past 2 s in one call.
+- **Memory is the next limit.** Each node and edge costs several JS objects: the view's node, a set of its
+  neighbors, the edge with its resolved id, and keys for numbering parallel edges. Leaner storage (typed arrays
+  for neighbors and edge ends, numeric pair keys) would let larger graphs fit.
 - **Drawing it isn't the same as moving it.** With TypeScript, a step plus a frame stays under 100 ms (10 frames
   a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 121 × 121 (43,681).
-- **Next to the browser libraries.** In his list, 96,840 sits between Alchemy (60K) and vis-network (140K),
-  ahead of ECharts (44K), Cytoscape.js and G6 (5.7K). It is behind the WebGL and GPU renderers (sigma.js,
+- **Next to the browser libraries.** In his list, 144,760 sits next to vis-network (140K), ahead of Alchemy
+  (60K), ECharts (44K), Cytoscape.js and G6 (5.7K). It is behind the WebGL and GPU renderers (sigma.js,
   cosmos.gl, echarts-gl, VivaGraphJS: 480K+, never froze). The rules differ, though: NSH allows 2 s rather than
-  10 s, and Chrome there was throttled 4×. So treat this as the same order of magnitude, not a ranking.
+  10 s and caps memory, and Chrome there was throttled 4×. So treat this as the same order of magnitude, not a
+  ranking.
 
 The gallery (`nsh run example/Gallery.tsx`) also redoes VivaGraphJS's examples
 ([hello, groups, light, big, 3d, dynamic](https://github.com/anvaka/VivaGraphJS/tree/master/examples)) with

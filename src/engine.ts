@@ -128,6 +128,10 @@ interface Viewport {
 
 /** How long the first load may tick before its first frame, in ms. */
 const WARM_UP_MS = 60;
+/** How long `setDataAsync` works before it lets the event loop have a turn, in ms. */
+const LOAD_SLICE_MS = 40;
+/** Loading checks whether to yield once every this + 1 items. */
+const CHUNK_MASK = 2047;
 const PARALLEL_SPACING = 22;
 const TWEEN_MS = 450;
 const VIEW_TWEEN_MS = 300;
@@ -202,6 +206,14 @@ export class GraphEngine {
   private layoutHold = 0;
   /** What the last layout tick cost, in ms. */
   lastTickMs = 0;
+  /**
+   * The degree from which a node is a hub (Infinity when the graph has none): at least three times the
+   * typical (median) degree and a quarter of the busiest node's. Graphs whose nodes are alike, such as a
+   * grid, have no hubs. The renderer captions hubs even when they are small on screen.
+   */
+  hubDegree = Infinity;
+  /** The busiest drawn node's degree. */
+  maxDegree = 0;
   /** When the last reduced-motion progress was shown (ms). */
   private lastQuietDraw = -Infinity;
 
@@ -217,6 +229,11 @@ export class GraphEngine {
   private paintedVersion = -1;
   private paintedNodes: EngineNode[] | null = null;
   private paintBuffer = new Float64Array(0);
+  /** The load `setDataAsync` has under way, the data waiting for its turn, and the loop running them. */
+  private loadSteps_: Generator<void, void, void> | null = null;
+  private pendingData: GraphData | null = null;
+  private loadRun: Promise<void> | null = null;
+  private afterLoad: (() => void)[] = [];
   /** Bumped when radii change; the painter's radii are as of `paintedRadii`. */
   private radiiVersion = 0;
   private paintedRadii = -1;
@@ -236,10 +253,78 @@ export class GraphEngine {
    * and selection; new ones start next to a neighbor that is already placed.
    */
   setData(data: GraphData) {
+    this.finishLoad();
+    this.pendingData = null;
+    drain(this.loadSteps(data));
+  }
+
+  /**
+   * Shows `data` as `setData` does, but at most about `sliceMs` at a time, with turns of the event loop in
+   * between: a graph too large to load in one call (NSH stops any call into JS after 2 s) still loads, and
+   * the app keeps answering meanwhile. While it loads, `loading` is true and the engine is half updated:
+   * don't step, draw or hit-test it. Calls that change the graph (`setData`, `setOptions`, collapsing)
+   * finish the load at once first. Data given again while one loads waits, and only the latest is loaded;
+   * the promise resolves once it is shown.
+   */
+  setDataAsync(data: GraphData, sliceMs = LOAD_SLICE_MS): Promise<void> {
+    this.pendingData = data;
+    if (!this.loadRun) {
+      this.loadRun = this.runLoads(sliceMs).finally(() => {
+        this.loadRun = null;
+      });
+    }
+    return this.loadRun;
+  }
+
+  /** Whether `setDataAsync` is part way through a load. */
+  get loading(): boolean {
+    return this.loadSteps_ !== null;
+  }
+
+  /** Runs `fn` now, or once the data `setDataAsync` is loading is shown. */
+  whenLoaded(fn: () => void) {
+    if (this.loading || this.pendingData) this.afterLoad.push(fn);
+    else fn();
+  }
+
+  /** Finishes the load `setDataAsync` has under way, in this call. */
+  finishLoad() {
+    const g = this.loadSteps_;
+    if (!g) return;
+    this.loadSteps_ = null;
+    drain(g);
+  }
+
+  private async runLoads(sliceMs: number) {
+    while (this.pendingData) {
+      const g = this.loadSteps(this.pendingData);
+      this.pendingData = null;
+      this.loadSteps_ = g;
+      try {
+        for (;;) {
+          const end = now() + sliceMs;
+          let r = g.next();
+          while (!r.done && now() < end) r = g.next();
+          if (r.done || this.loadSteps_ !== g) break; // done, or `finishLoad` finished it
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (this.loadSteps_ !== g) break;
+        }
+      } finally {
+        if (this.loadSteps_ === g) this.loadSteps_ = null;
+      }
+    }
+    const queued = this.afterLoad;
+    this.afterLoad = [];
+    for (const fn of queued) fn();
+  }
+
+  private *loadSteps(data: GraphData): Generator<void, void, void> {
     const previous = this.model;
     const model = new Map<string, EngineNode>();
     const modelNodes: EngineNode[] = [];
+    let work = 0;
     for (const node of data.nodes) {
+      if ((++work & CHUNK_MASK) === 0) yield;
       if (model.has(node.id)) continue; // first one wins
       let n = previous.get(node.id);
       if (n) n.node = node;
@@ -256,6 +341,7 @@ export class GraphEngine {
     const pairCount = new Map<string, number>();
     const degree = new Map<string, number>();
     for (const edge of data.edges) {
+      if ((++work & CHUNK_MASK) === 0) yield;
       if (!model.has(edge.from) || !model.has(edge.to)) continue;
       const pair = edge.from < edge.to ? `${edge.from}${SEP}${edge.to}` : `${edge.to}${SEP}${edge.from}`;
       const nth = pairCount.get(pair) ?? 0;
@@ -280,7 +366,7 @@ export class GraphEngine {
       this.supers.delete(g);
       this.anchors.delete(g);
     }
-    this.rebuild(null);
+    yield* this.rebuildSteps(null);
   }
 
   /**
@@ -290,6 +376,12 @@ export class GraphEngine {
    * when nodes came or went (null: as for a data change).
    */
   private rebuild(alpha: number | null) {
+    this.finishLoad();
+    drain(this.rebuildSteps(alpha));
+  }
+
+  private *rebuildSteps(alpha: number | null): Generator<void, void, void> {
+    let work = 0;
     const previous = this.byId;
     const nodes: EngineNode[] = [];
     const byId = new Map<string, EngineNode>();
@@ -302,6 +394,7 @@ export class GraphEngine {
     };
     const hidden = new Map<string, EngineNode[]>();
     for (const n of this.modelNodes) {
+      if ((++work & CHUNK_MASK) === 0) yield;
       if (n.group !== null && this.collapsed.has(n.group)) {
         const list = hidden.get(n.group);
         if (list) list.push(n);
@@ -330,6 +423,7 @@ export class GraphEngine {
     for (const n of nodes) if (!previous.has(n.id)) added++;
     let removed = 0;
     for (const id of previous.keys()) if (!byId.has(id)) removed++;
+    yield;
 
     // The node that draws a data node: itself, or its group's super node.
     const slot = (id: string): EngineNode => {
@@ -339,6 +433,7 @@ export class GraphEngine {
     const edges: EngineEdge[] = [];
     const merged = new Map<string, EngineEdge>();
     for (const edge of this.modelEdges) {
+      if ((++work & CHUNK_MASK) === 0) yield;
       const s = slot(edge.from);
       const t = slot(edge.to);
       const touchesGroup = s.superOf !== null || t.superOf !== null;
@@ -378,6 +473,7 @@ export class GraphEngine {
     const pairs: string[] = [];
     const edgeById = new Map<string, EngineEdge>();
     for (const e of edges) {
+      if ((++work & CHUNK_MASK) === 0) yield;
       const s = nodes[e.source];
       const t = nodes[e.target];
       const pair = s.id < t.id ? `${s.id}${SEP}${t.id}` : `${t.id}${SEP}${s.id}`;
@@ -395,27 +491,33 @@ export class GraphEngine {
         s.degree++;
       }
     }
-    edges.forEach((e, i) => {
-      if (e.self) return;
+    const customEdges: number[] = [];
+    for (let i = 0; i < edges.length; i++) {
+      if ((++work & CHUNK_MASK) === 0) yield;
+      const e = edges[i];
+      if (e.edge.color || strokeWidth(e.edge.width) !== 1.5) customEdges.push(i);
+      if (e.self) continue;
       const m = pairCount.get(pairs[i])!;
-      if (m < 2) return;
+      if (m < 2) continue;
       // Spread m parallel edges symmetrically; flip for edges drawn the other way round.
       const offset = (e.loopIndex - (m - 1) / 2) * PARALLEL_SPACING;
       e.bend = nodes[e.source].id < nodes[e.target].id ? offset : -offset;
-    });
+    }
+    yield;
 
+    // From here on the engine shows the new graph.
     this.nodes = nodes;
     this.edges = edges;
-    this.customEdges = [];
-    edges.forEach((e, i) => {
-      if (e.edge.color || strokeWidth(e.edge.width) !== 1.5) this.customEdges.push(i);
-    });
+    this.customEdges = customEdges;
     this.colorStamp++;
     this.byId = byId;
     this.edgeById = edgeById;
+    this.findHubs();
     this.updateRadii();
-    this.placeNewNodes();
+    yield;
+    yield* this.placeNewNodes();
     for (const n of nodes) {
+      if ((++work & CHUNK_MASK) === 0) yield;
       if (n.node.pinned === true) {
         n.fx = n.x;
         n.fy = n.y;
@@ -425,7 +527,14 @@ export class GraphEngine {
         n.pinnedByData = false;
       }
     }
-    this.sim.setGraph(nodes, edges.map((e) => ({ source: e.source, target: e.target })));
+    const links = new Array<{ source: number; target: number }>(edges.length);
+    for (let i = 0; i < edges.length; i++) {
+      if ((++work & CHUNK_MASK) === 0) yield;
+      links[i] = { source: edges[i].source, target: edges[i].target };
+    }
+    yield;
+    this.sim.setGraph(nodes, links);
+    yield;
 
     // Keep hover and selection when their target is still there. Selected nodes stay selected while
     // their group is collapsed; an edge bundled away, or a group expanded, is let go.
@@ -442,6 +551,7 @@ export class GraphEngine {
     this.dragGroup = [];
 
     this.prepareColors();
+    yield;
     const first = !this.loaded;
     this.loaded = this.loaded || nodes.length > 0;
     if (first || added > 0 || removed > 0) {
@@ -450,10 +560,17 @@ export class GraphEngine {
     this.geometryVersion++;
     this.dirty = true;
     if (this.painter) {
+      yield;
       const packed = new Float64Array(edges.length * 5);
-      edges.forEach((e, i) => {
-        packed.set([e.source, e.target, e.bend, e.self ? 1 : 0, e.loopIndex], i * 5);
-      });
+      for (let i = 0, o = 0; i < edges.length; i++, o += 5) {
+        if ((++work & CHUNK_MASK) === 0) yield;
+        const e = edges[i];
+        packed[o] = e.source;
+        packed[o + 1] = e.target;
+        packed[o + 2] = e.bend;
+        packed[o + 3] = e.self ? 1 : 0;
+        packed[o + 4] = e.loopIndex;
+      }
       this.painter.setEdges(new Uint8Array(packed.buffer));
     }
   }
@@ -521,6 +638,7 @@ export class GraphEngine {
    * wherever the super node went, as they were placed before. Reports a `group` event for each change.
    */
   setGroupsCollapsed(ids: Iterable<string> | null, collapse: boolean) {
+    this.finishLoad();
     const present = this.groupIds();
     const targets = [...new Set(ids ?? present)].filter((g) => present.has(g) && this.collapsed.has(g) !== collapse);
     if (targets.length === 0) return;
@@ -610,6 +728,30 @@ export class GraphEngine {
     this.slots.prepare(keys);
   }
 
+  private findHubs() {
+    // The degrees' median by counting: no sort.
+    let max = 0;
+    let count = 0;
+    for (const n of this.nodes) {
+      if (n.superOf !== null) continue;
+      count++;
+      if (n.degree > max) max = n.degree;
+    }
+    const histogram = new Uint32Array(max + 1);
+    for (const n of this.nodes) if (n.superOf === null) histogram[n.degree]++;
+    let median = 0;
+    for (let d = 0, seen = 0; d <= max; d++) {
+      seen += histogram[d];
+      if (seen * 2 >= count) {
+        median = d;
+        break;
+      }
+    }
+    const cut = Math.max(3 * Math.max(1, median), max / 4, 3);
+    this.maxDegree = max;
+    this.hubDegree = max >= cut ? cut : Infinity;
+  }
+
   private updateRadii() {
     const sizing = this.options.nodeSizing;
     let maxDeg = 1;
@@ -633,8 +775,9 @@ export class GraphEngine {
     this.radiiVersion++;
   }
 
-  private placeNewNodes() {
+  private *placeNewNodes(): Generator<void, void, void> {
     const fresh = this.nodes.filter((n) => Number.isNaN(n.x));
+    let work = 0;
     if (fresh.length === 0) return;
     const placedBefore = this.nodes.length - fresh.length;
     const center = placedBefore > 0 ? this.screenToGraph(this.width / 2, this.height / 2) : { x: 0, y: 0 };
@@ -643,6 +786,7 @@ export class GraphEngine {
     // Several passes, so chains of new nodes each start next to the one before.
     for (let pass = 0; pass < 3; pass++) {
       for (const n of fresh) {
+        if ((++work & CHUNK_MASK) === 0) yield;
         if (!Number.isNaN(n.x)) continue;
         if (Number.isFinite(n.node.x) && Number.isFinite(n.node.y)) {
           n.x = n.node.x!;
@@ -672,6 +816,7 @@ export class GraphEngine {
   // Options and layout
 
   setOptions(options: Partial<EngineOptions>) {
+    this.finishLoad();
     const prev = this.options;
     this.options = { ...prev, ...options };
     const o = this.options;
@@ -1629,6 +1774,11 @@ function clamp(v: number, lo: number, hi: number) {
 
 function easeInOut(t: number) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+/** Runs a generator to its end. */
+function drain(g: Generator<void, void, void>) {
+  while (!g.next().done);
 }
 
 function now(): number {
