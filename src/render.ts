@@ -67,6 +67,8 @@ export function tintAlpha(edgeCount: number): number {
 }
 
 const DIM = 0.18;
+/** Nodes are drawn at least this big (radius, in screen points), so a graph seen whole still shows its colors. */
+const MIN_NODE_PX = 1.75;
 /** A super node's inner ring: how far inside its edge, and how wide, in graph units (it zooms with the node). */
 const SUPER_RING_INSET = 5;
 const SUPER_RING_WIDTH = 2;
@@ -179,6 +181,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   cx.lineCap = "round";
   cx.lineJoin = "round";
   const px = 1 / k; // one screen point, in graph units
+  const minR = MIN_NODE_PX * px;
   // The decimals the Rust painter writes coordinates with: fewer when zoomed out, where they cannot be
   // seen (rounding moves a point 0.05 screen points at most, up to 10× zoom), for shorter paths to parse.
   const decimals = k <= 0.1 ? 0 : k <= 1 ? 1 : 2;
@@ -295,7 +298,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   const tintColor = (r: number) => withAlpha(distinct[r], tintAlpha(edges.length));
   if (native) {
     // The Rust painter traces each pass's default-look edges into two SVG paths (lines, arrow heads).
-    engine.paintPositions(native.painter);
+    engine.paintPositions(native.painter, minR);
     let sent = states;
     if (customs.length > 0) {
       sent = states.slice();
@@ -439,8 +442,9 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       cx.beginPath();
       for (const i of members![b]) {
         const n = nodes[i];
-        cx.moveTo(n.x + n.r, n.y);
-        cx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+        const r = n.r < minR ? minR : n.r;
+        cx.moveTo(n.x + r, n.y);
+        cx.arc(n.x, n.y, r, 0, Math.PI * 2);
       }
       cx.fill();
     }

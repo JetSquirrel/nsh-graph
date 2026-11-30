@@ -20,6 +20,7 @@ import {
 import { circularLayout, gridLayout, hierarchicalLayout, type LayoutNode, type Positions } from "./layouts";
 import { nativeBackend, type NativeBackend, type NativeGraphPainter } from "./native";
 import { OTHER, SlotAssigner, naturalCompare } from "./palette";
+import { pivotLayout } from "./pivot";
 import { ForceSimulation, lcg, phyllotaxis, type SimNode } from "./simulation";
 import type {
   ColorBy,
@@ -144,6 +145,8 @@ interface PainterSyncState {
   geometryVersion: number;
   nodes: readonly EngineNode<unknown>[] | null;
   radiiVersion: number;
+  /** The smallest radius the painter's circles were given (see `paintPositions`). */
+  minR: number;
 }
 
 interface StagedModel<N, E> {
@@ -161,6 +164,10 @@ const WARM_UP_MS = 60;
 const LOAD_SLICE_MS = 40;
 /** Loading checks whether to yield once every this + 1 items. */
 const CHUNK_MASK = 2047;
+/** From this many nodes, a first force layout starts from graph distances (pivot MDS) instead of next to neighbors. */
+const PIVOT_MIN_NODES = 100;
+/** How hot the force layout starts on positions from pivot MDS, which only need polishing. */
+const PIVOT_ALPHA = 0.5;
 const TWEEN_MS = 450;
 const VIEW_TWEEN_MS = 300;
 
@@ -225,6 +232,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   private slots = new SlotAssigner(8);
   private random = lcg(42);
   private loaded = false;
+  /** The last load placed its nodes by pivot MDS. */
+  private pivotPlaced = false;
   private tween: { from: Positions; to: Positions; start: number } | null = null;
   private viewTween: { from: Viewport; to: Viewport; start: number } | null = null;
   private shapes: EdgeShape[] = [];
@@ -632,7 +641,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     const first = !this.loaded;
     this.loaded = this.loaded || nodes.length > 0;
     if (first || proj.added > 0 || proj.removed > 0) {
-      this.runLayout(first ? 1 : alpha ?? (proj.added > 0 ? 0.6 : 0.3), first);
+      this.runLayout(first ? (this.pivotPlaced ? PIVOT_ALPHA : 1) : alpha ?? (proj.added > 0 ? 0.6 : 0.3), first);
     }
     this.geometryVersion++;
     this.dirty = true;
@@ -812,6 +821,24 @@ export class GraphEngine<N = unknown, E = unknown> {
     let work = 0;
     if (fresh.length === 0) return;
     const placedBefore = drawn.length - fresh.length;
+    this.pivotPlaced = false;
+    if (placedBefore === 0 && fresh.length >= PIVOT_MIN_NODES && this.options.layout === "force") {
+      // Every node is new: start from graph distances.
+      const ends: number[] = [];
+      for (let i = 0; i < drawn.length; i++) for (const j of drawn[i].neighbors) if (j > i) ends.push(i, j);
+      if (ends.length > 0) {
+        const xy = new Float64Array(drawn.length * 2);
+        yield* pivotLayout(drawn.length, ends, this.sim.config.linkDistance, this.random, xy);
+        for (let i = 0; i < drawn.length; i++) {
+          const d = drawn[i];
+          const own = Number.isFinite(d.node.x) && Number.isFinite(d.node.y);
+          d.x = own ? d.node.x! : xy[2 * i];
+          d.y = own ? d.node.y! : xy[2 * i + 1];
+        }
+        this.pivotPlaced = true;
+        return;
+      }
+    }
     const center = placedBefore > 0 ? this.screenToGraph(this.width / 2, this.height / 2) : { x: 0, y: 0 };
     const linkDistance = this.sim.config.linkDistance;
     let spiral = 0;
@@ -1863,7 +1890,7 @@ export class GraphEngine<N = unknown, E = unknown> {
   private getPainterState(painter: NativeGraphPainter): PainterSyncState {
     let state = this.painterStates.get(painter);
     if (!state) {
-      state = { edgesVersion: -1, geometryVersion: -1, nodes: null, radiiVersion: -1 };
+      state = { edgesVersion: -1, geometryVersion: -1, nodes: null, radiiVersion: -1, minR: 0 };
       this.painterStates.set(painter, state);
     }
     return state;
@@ -1886,15 +1913,19 @@ export class GraphEngine<N = unknown, E = unknown> {
     state.edgesVersion = this.edgesVersion;
   }
 
-  /** Hands the nodes' positions and radii (and edges if stale) to `painter`, tracked per painter instance. */
-  paintPositions(painter: NativeGraphPainter) {
+  /**
+   * Hands the nodes' positions and radii (and edges if stale) to `painter`, tracked per painter instance.
+   * Radii below `minR` are sent as `minR`, so specks stay visible when zoomed out.
+   */
+  paintPositions(painter: NativeGraphPainter, minR = 0) {
     this.syncPainterEdges(painter);
     const state = this.getPainterState(painter);
-    if (state.geometryVersion === this.geometryVersion && state.nodes === this.nodes) return;
+    const sameMin = state.minR === minR;
+    if (sameMin && state.geometryVersion === this.geometryVersion && state.nodes === this.nodes) return;
     // Straight after a Rust tick, with nothing moved in JS since: the tick's own buffer is the positions,
     // and the painter has the radii already.
     const fresh = this.sim.positions;
-    if (fresh && painter.setPositions && state.nodes === this.nodes && state.radiiVersion === this.radiiVersion) {
+    if (fresh && sameMin && painter.setPositions && state.nodes === this.nodes && state.radiiVersion === this.radiiVersion) {
       painter.setPositions(fresh);
       state.geometryVersion = this.geometryVersion;
       return;
@@ -1907,12 +1938,13 @@ export class GraphEngine<N = unknown, E = unknown> {
       const node = nodes[i];
       pos[j] = node.x;
       pos[j + 1] = node.y;
-      pos[j + 2] = node.r;
+      pos[j + 2] = node.r < minR ? minR : node.r;
     }
     painter.setNodes(new Uint8Array(pos.buffer));
     state.geometryVersion = this.geometryVersion;
     state.nodes = nodes;
     state.radiiVersion = this.radiiVersion;
+    state.minR = minR;
   }
 
   /** The color of a category (or group): its palette slot; nodes without one, and those past the palette's end, share `other`. */

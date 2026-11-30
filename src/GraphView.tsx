@@ -133,9 +133,10 @@ const HIT_SLOP_TOUCH = 8;
 const DOUBLE_TAP_MS = 350;
 /**
  * Past this many nodes + edges, data loads a slice at a time (`GraphEngine.setDataAsync`): one call would
- * take over ~300 ms on QuickJS, and past ~100,000 more than the 2 s NSH allows a call into JS.
+ * take over ~300 ms on QuickJS (a first load places the nodes by pivot MDS too), and on big graphs more than
+ * the 2 s NSH allows a call into JS.
  */
-const CHUNKED_LOAD = 20_000;
+const CHUNKED_LOAD = 8_000;
 /** The tooltip's distance from the pointer, in points. */
 const TIP_OFFSET = 14;
 
