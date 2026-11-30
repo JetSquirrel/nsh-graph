@@ -7,11 +7,26 @@ export { setNativeBackend, nativeBackend, type NativeBackend, type NativeForceLa
 export { hierarchicalLayout, circularLayout, gridLayout, DEFAULT_HIERARCHICAL } from "./layouts";
 export { renderGraph, type RenderTheme, type Ctx2D } from "./render";
 export { PALETTE_LIGHT, PALETTE_DARK, OTHER } from "./palette";
+export {
+  fromOpenCypher,
+  fromGremlin,
+  createNeptuneClient,
+  NeptuneError,
+  DEFAULT_CAPTION_KEYS,
+  type NeptuneClient,
+  type NeptuneClientOptions,
+  type NeptuneMapping,
+  type NeptuneNode,
+  type NeptuneEdge,
+  type NeptuneGraph,
+} from "./neptune";
+export { signRequest, type AwsCredentials, type SignOptions, type SignableRequest } from "./sigv4";
 export type {
   GraphNode,
   GraphEdge,
   GraphData,
   ResolvedEdge,
+  GraphGroup,
   Selection,
   HitTarget,
   LayoutKind,

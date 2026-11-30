@@ -19,11 +19,14 @@ model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, cont
   Hovering highlights neighbors. Arrow keys walk the graph; `+`/`-`/`0` zoom and fit; `p` pins; Esc clears.
 - **Drawing**: edges batched by state, with arrows; curved parallel edges and self loops; edge captions; community
   hulls; degree-based node sizing; captions inside or under nodes, with collision culling in `auto` mode.
+- **Communities**: [collapse a group](#communities) into one super node with its member count; edges to it are
+  bundled per direction and captioned `×N`. Double-tap (or Enter) expands it, members back where they were.
 - **Colors**: theme tokens (light and dark) plus a categorical palette validated for color-blind viewers. Its
   order is fixed and never cycled; categories past the eighth share a neutral gray. A category keeps its color
   when others are filtered out.
 - **Data**: pass `data`. Changes are diffed by id, so nodes keep their positions, pins and selection; new nodes
-  start next to a neighbor.
+  start next to a neighbor. [Amazon Neptune](#amazon-neptune) query results (openCypher and Gremlin) convert
+  directly, and a small client queries Neptune over HTTPS with IAM (SigV4) signing.
 - **Export**: `controller.toImage()` renders the whole graph to a PNG through `OffscreenCanvas`.
 
 ## Install
@@ -40,7 +43,7 @@ This adds it to `"dependencies"` in the app's nsh.json and pins it in `nsh.lock`
 and, optionally, the Rust backend from `"nsh-graph/native"` (see [Rust backend](#rust-backend)). The package
 includes Rust, so the app builds with the Rust toolchain (and the `wasm32-unknown-unknown` target for the web).
 
-Requires NSH 0.6 or later. 0.6 added `onKeyDown`, `onPinch` and `captureKeys`, which the view uses.
+Requires NSH 0.7 or later (its Rust side builds against `nsh-core` 0.7). 0.6 added `onKeyDown`, `onPinch` and `captureKeys`, which the view uses.
 
 ## Use
 
@@ -116,8 +119,9 @@ interface GraphEdge<T> { id?: string; from: string; to: string; caption?: string
 | `minZoom` / `maxZoom` | `0.05` / `6` | |
 | `colors` | theme | `background`, `text`, `surface`, `edge`, `edgeHighlight`, `edgeText`, `selection`, `palette`, `other`. |
 | `fontFamily` | `"system-ui"` | |
-| `onSelectionChange(selection)` | | `{ kind: "node", node, nodes }` (`node` is the one selected last, `nodes` all of them), `{ kind: "edge", edge }` or `null`. |
+| `onSelectionChange(selection)` | | `{ kind: "node", node, nodes }` (`node` is the one selected last, `nodes` all of them), `{ kind: "edge", edge }`, `{ kind: "group", group }` (a super node), `{ kind: "bundle", edges }` or `null`. |
 | `onNodeActivate(node)` | | Double-tap, double-click or Enter. |
+| `onGroupToggle(group, collapsed)` | | A group was collapsed or expanded. |
 | `onHover(target)` | | Desktops and the web. |
 | `onContextMenu(target, { position, pagePosition })` | | Open a menu with `Menu.popup(items, e.pagePosition)` from `nsh/desktop`. |
 | `style`, `class`, `testID`, `accessibilityLabel` | | |
@@ -132,13 +136,100 @@ graph.select(id, { center: true });  graph.selectEdge(id);  graph.clearSelection
 graph.selectNodes(ids, "add");  graph.selectAll();  graph.selectedIds();  graph.isSelected(id);  graph.fitSelection();
 graph.relayout();  graph.setPinned(id, true);  graph.isPinned(id);  graph.unpinAll();
 graph.node(id);  graph.position(id);  graph.degree(id);  graph.neighbors(id);  graph.edgesOf(id);
+graph.groups();   // reactive
+graph.collapseGroup(id);  graph.expandGroup(id);  graph.toggleGroup(id);  graph.collapseAllGroups();  graph.expandAllGroups();
+graph.isCollapsed(id);  graph.group(id);  graph.selectGroup(id);  graph.setGroupLabel(id, "Harbor crew");
 const png = await graph.toImage({ scale: 2 });   // Blob
 ```
 
+### Communities
+
+Nodes that share a `group` (a community from Louvain, say) form a group. `graph.collapseGroup(id)` draws the
+group as one super node: bigger than the other nodes, with a double ring, its member count inside and its label
+under it. Edges between the group and another node or group are bundled into one per direction, drawn thicker
+and captioned `×N`, even without `edgeLabels`. Edges inside the group are hidden. A super node starts at its
+members' center. When it expands, by double-tap, Enter or `expandGroup`, the members come back around wherever it
+was dragged, placed as they were.
+
+Collapsing changes only what is drawn:
+
+- `node`, `degree`, `neighbors`, `edgesOf` and the legend still describe the whole graph.
+- Colors stay the same: with `colorBy="group"` a super node has its group's color, and with `"category"` it has
+  the color of its members' most common category.
+- Selected members stay selected while their group is collapsed, and their super node shows the ring.
+- A selected super node is `{ kind: "group", group }`, with `group.nodes` listing its members. A selected bundle
+  is `{ kind: "bundle", edges }`.
+- New members that arrive in `data` while the group is collapsed join it hidden. A group that no node has any
+  more is no longer collapsed.
+
+`graph.groups()` lists the groups with their members and whether each is collapsed, for a community list.
+Hosts that switch on `selection.kind` or `target.kind` should handle `"group"` and `"bundle"`.
+
+### Amazon Neptune
+
+`fromOpenCypher` and `fromGremlin` turn [Amazon Neptune](https://aws.amazon.com/neptune/) query results into
+`data`. `createNeptuneClient` sends the queries to Neptune's HTTPS endpoints, signed with SigV4 when IAM database
+authentication is on, and returns the graph.
+
+```tsx
+import { signal } from "nsh";
+import { GraphView, createNeptuneClient, mergeGraphData, type NeptuneGraph } from "nsh-graph";
+
+const neptune = createNeptuneClient({
+  endpoint: "https://my-db.cluster-abc.us-east-1.neptune.amazonaws.com:8182",
+  // Only with IAM database authentication on. A function is asked on every request, so it can refresh.
+  iam: { region: "us-east-1", credentials: () => loadCredentials() },
+});
+
+function Routes() {
+  const data = signal<NeptuneGraph>({ nodes: [], edges: [] });
+  neptune
+    .openCypher("MATCH p = (a:airport {code: $code})-[:route]->() RETURN p LIMIT 50", { code: "SEA" })
+    .then((g) => data.set(g));
+  return (
+    <GraphView
+      data={data()}
+      edgeLabels
+      // Double-tap a node to bring in its neighbors.
+      onNodeActivate={async (node) => {
+        const more = await neptune.neighbors(node.id);
+        data.update((d) => mergeGraphData(d, more));
+      }}
+      style={{ flex: 1 }}
+    />
+  );
+}
+```
+
+- **Queries:**
+  - `openCypher(query, parameters?)` uses Neptune Database's `/openCypher` endpoint, or a Neptune Analytics
+    graph's `/queries` with `kind: "analytics"`.
+  - `gremlin(query)` uses `/gremlin` and asks for untyped GraphSON 3, as Neptune recommends.
+  - `neighbors(id, limit = 100)` returns a node with its relationships and neighbors.
+  - `openCypherJson` and `gremlinJson` return the response body as it is, for tables and counts.
+- **Reading results:** `fromOpenCypher` finds nodes and relationships (`~id`, `~labels`, `~start`, `~end`,
+  `~type`) anywhere in a result: in rows, lists, maps and paths. `fromGremlin` reads vertices, edges, paths and
+  `elementMap()` maps in GraphSON 1, 2 or 3, typed or not, and splits Neptune's multiple labels (`a::b`).
+- **Mapping:**
+  - A node's category is its first label, and its caption is the first of its `caption`, `name`, `title` or
+    `code` properties. Its labels and properties go in `data`.
+  - An edge's caption is its type.
+  - Options `caption`, `category`, `group` (a property, such as a community written by Neptune Analytics'
+    Louvain), `edgeCaption` and `endpoints` change that.
+- **Missing ends:** when an edge's end isn't in the results, it gets a stand-in node with just its id, so the edge
+  still shows. Merging never lets a stand-in overwrite a node already shown.
+- **Errors:** a failed request throws `NeptuneError`, with the HTTP status, Neptune's error code
+  (`MalformedQueryException`…) and its message.
+- **Network:** Neptune endpoints usually sit in a VPC, so the app has to run where it can reach them. Otherwise,
+  point `endpoint` at your own backend that forwards the queries.
+- **Credentials:** don't ship long-term AWS credentials in an app. Use temporary credentials limited to the
+  Neptune actions the app needs.
+
 ### Without the view
 
-`GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout` and `renderGraph` are plain
-TypeScript with no NSH imports. Use them to lay out graphs headless, or to draw into any Canvas 2D context.
+`GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout`, `renderGraph`,
+`fromOpenCypher` and `fromGremlin` are plain TypeScript with no NSH imports. Use them to lay out graphs headless,
+to draw into any Canvas 2D context, or to read Neptune results anywhere.
 
 ## How it works
 
@@ -158,6 +249,8 @@ src/
   GraphView.tsx   the NSH component: canvas, frame loop, touch / mouse / wheel / pinch / keyboard
   GraphLegend.tsx legend component
   native.ts       the optional Rust backend's interface and setNativeBackend
+  neptune.ts      Amazon Neptune: openCypher and Gremlin results as graph data, an HTTPS client
+  sigv4.ts        AWS Signature Version 4 (Neptune's IAM authentication) on WebCrypto
 native/src/
   lib.rs          the native module: ForceLayout and GraphPainter, data in little-endian buffers
   sim.rs          the force simulation, step for step the same as simulation.ts
@@ -286,7 +379,6 @@ with `nsh upgrade nsh-graph`.
 
 ## Roadmap
 
-- Collapsing communities into super nodes (as gpui-graph does)
 - Lasso selection (box selection is in)
 - Edge bundling and level-of-detail rendering for graphs of several thousand nodes
 - Keep positions in Rust between ticks, so a native tick no longer copies every node through JS
