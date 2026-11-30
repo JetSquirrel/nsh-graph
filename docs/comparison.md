@@ -128,14 +128,14 @@ Server VM, with no throttling. Each size was measured once.
 
 | Grid | Nodes + links | TS load | TS step | TS frame | Rust load | Rust step | Rust frame |
 |---|---|---|---|---|---|---|---|
-| 20 × 20 | 1,160 | 82 ms | 16 ms | 12 ms | 54 ms | 2 ms | 3 ms |
-| 30 × 30 | 2,640 | 113 ms | 29 ms | 12 ms | 89 ms | 2 ms | 4 ms |
-| 44 × 44 | 5,720 | 177 ms | 60 ms | 12 ms | 136 ms | 6 ms | 6 ms |
-| 66 × 66 | 12,936 | 198 ms | 140 ms | 31 ms | 236 ms | 12 ms | 17 ms |
-| 99 × 99 | 29,205 | 429 ms | 333 ms | 75 ms | 495 ms | 29 ms | 37 ms |
-| 121 × 121 | 43,681 | 685 ms | 511 ms | 111 ms | 729 ms | 44 ms | 55 ms |
-| 147 × 147 | 64,533 | 1,044 ms | 801 ms | 163 ms | 1,049 ms | 68 ms | 83 ms |
-| **180 × 180** | **96,840** | 1,625 ms | 1,243 ms | 253 ms | 1,593 ms | 109 ms | 126 ms |
+| 20 × 20 | 1,160 | 85 ms | 15 ms | 13 ms | 35 ms | 1 ms | 2 ms |
+| 30 × 30 | 2,640 | 110 ms | 29 ms | 12 ms | 81 ms | 2 ms | 4 ms |
+| 44 × 44 | 5,720 | 180 ms | 61 ms | 14 ms | 132 ms | 4 ms | 6 ms |
+| 66 × 66 | 12,936 | 172 ms | 139 ms | 33 ms | 237 ms | 9 ms | 15 ms |
+| 99 × 99 | 29,205 | 455 ms | 328 ms | 72 ms | 485 ms | 20 ms | 35 ms |
+| 121 × 121 | 43,681 | 670 ms | 522 ms | 111 ms | 712 ms | 34 ms | 51 ms |
+| 147 × 147 | 64,533 | 1,019 ms | 774 ms | 158 ms | 1,073 ms | 56 ms | 82 ms |
+| **180 × 180** | **96,840** | 1,573 ms | 1,234 ms | 243 ms | 1,681 ms | 82 ms | 119 ms |
 | 220 × 220 | 145,200 | **stopped** | | | **stopped** | | |
 
 What it shows:
