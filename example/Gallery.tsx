@@ -1,9 +1,10 @@
-// Every dataset in ./datasets, to try the view against real and awkward data, and VivaGraphJS's examples
-// redone with nsh-graph: `nsh run example/Gallery.tsx`.
+// Every dataset in ./datasets, to try the view against real and awkward data, VivaGraphJS's examples redone with
+// nsh-graph, and the real graphs of its examples, fetched from GitHub when picked: `nsh run example/Gallery.tsx`.
 import { colorScheme, effect, mount, setColorScheme, signal, Text, View } from "nsh";
-import { GraphLegend, GraphView, createGraphController, mergeGraphData, type ColorBy, type LayoutKind, type Selection } from "nsh-graph";
+import { GraphLegend, GraphView, createGraphController, mergeGraphData, type ColorBy, type GraphData, type LayoutKind, type Selection } from "nsh-graph";
 import { datasets, type Dataset } from "./datasets";
 import { hello, lattice, preferential, seedling, sprout, teams } from "./vivagraph";
+import { fromVivaGraph, loadVivaGraph, vivaGraphs } from "./vivagraph-data";
 
 type Entry = Dataset & { grow?: boolean };
 
@@ -33,7 +34,10 @@ function Chip(props: { label: string; active: boolean; onPress: () => void; test
 function Gallery() {
   const graph = createGraphController();
   const current = signal<Entry>(datasets[0]);
-  const data = signal(datasets[0].data());
+  const data = signal<GraphData>(datasets[0].data());
+  // A graph of VivaGraphJS's being fetched (or failed), and the credit of the one shown: its source and license.
+  const remote = signal<{ id: string; state: "loading" | "failed"; message?: string } | null>(null);
+  const credit = signal<string | null>(null);
   const layout = signal<LayoutKind>("force");
   const colorBy = signal<ColorBy>("category");
   const hulls = signal(false);
@@ -49,12 +53,35 @@ function Gallery() {
 
   const pick = (id: string) => {
     const ds = all.find((d) => d.id === id)!;
+    remote.set(null);
+    credit.set(null);
     current.set(ds);
     started = Date.now();
     data.set(ds.data());
     colorBy.set(ds.id === "miserables" ? "group" : "category");
     // The karate club, Les Misérables and VivaGraph's examples are undirected.
     arrows.set(ds.id !== "karate" && ds.id !== "miserables" && !ds.id.startsWith("viva-"));
+  };
+
+  /** One of VivaGraphJS's real graphs: fetched (once), then shown with its credit. A later pick wins. */
+  const pickRemote = async (id: string) => {
+    const entry = vivaGraphs.find((g) => g.id === id)!;
+    const key = `data-${id}`;
+    current.set({ id: key, name: entry.name, data: () => data() });
+    remote.set({ id, state: "loading" });
+    try {
+      const file = await loadVivaGraph(id);
+      if (current().id !== key) return;
+      started = Date.now();
+      data.set(fromVivaGraph(file) as GraphData);
+      colorBy.set("category");
+      arrows.set(false);
+      remote.set(null);
+      credit.set([file.title, file.source, file.license].filter(Boolean).join(" · "));
+    } catch (err) {
+      if (current().id !== key) return;
+      remote.set({ id, state: "failed", message: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   // dynamic.html: tapping a node adds three linked to it. The selection is then cleared, so the same node
@@ -87,6 +114,26 @@ function Gallery() {
             testID="dark"
           />
         </View>
+        <View class="flex-row flex-wrap items-center gap-1">
+          <Text class="text-xs text-muted-foreground">VivaGraphJS data (from GitHub):</Text>
+          <Each of={[...vivaGraphs]}>
+            {(g) => (
+              <Chip
+                label={`${g().name} (${g().nodes.toLocaleString("en-US")})`}
+                active={current().id === `data-${g().id}`}
+                onPress={() => pickRemote(g().id)}
+                testID={`data-${g().id}`}
+              />
+            )}
+          </Each>
+        </View>
+        {remote() !== null ? (
+          <Text class="text-xs text-muted-foreground" testID="remote-status">
+            {remote()!.state === "loading" ? `Loading ${remote()!.id} from GitHub…` : `Could not load ${remote()!.id}: ${remote()!.message}`}
+          </Text>
+        ) : credit() !== null ? (
+          <Text class="text-xs text-muted-foreground" testID="credit">{`Data: ${credit()}`}</Text>
+        ) : null}
         <View class="flex-row flex-wrap items-center gap-1">
           <Each of={["force", "hierarchical", "circular", "grid"] as LayoutKind[]}>
             {(l) => <Chip label={l()} active={layout() === l()} onPress={() => layout.set(l())} testID={`layout-${l()}`} />}
