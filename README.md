@@ -16,7 +16,8 @@ model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, cont
   Tap to select; Shift-, Ctrl- or ⌘-click adds or removes a node, Shift-drag on the background draws a selection
   box, and dragging one of several selected nodes moves them all. Double-tap or Enter activates; right-click opens a
   context menu.
-  Hovering highlights neighbors. Arrow keys walk the graph; `+`/`-`/`0` zoom and fit; `p` pins; Esc clears.
+  Hovering highlights neighbors and shows a tooltip. Arrow keys walk the graph; `+`/`-`/`0` zoom and fit; `p` pins;
+  Esc clears.
 - **Drawing**: edges batched by state, with arrows; curved parallel edges and self loops; edge captions; community
   hulls; degree-based node sizing; captions inside or under nodes, with collision culling in `auto` mode.
 - **Communities**: [collapse a group](#communities) into one super node with its member count; edges to it are
@@ -123,6 +124,8 @@ interface GraphEdge<T> { id?: string; from: string; to: string; caption?: string
 | `onNodeActivate(node)` | | Double-tap, double-click or Enter. |
 | `onGroupToggle(group, collapsed)` | | A group was collapsed or expanded. |
 | `onHover(target)` | | Desktops and the web. |
+| `tooltips` | `true` | A card beside the pointer over a node, edge, group or bundle: its category and group (or what it is), caption, and relationship or member count. Desktops and the web. |
+| `tooltip(target)` | | Content in place of the built-in card; return `null` for none, or a `<GraphTooltip kicker title detail swatch>` for the same look with your own lines. |
 | `onContextMenu(target, { position, pagePosition })` | | Open a menu with `Menu.popup(items, e.pagePosition)` from `nsh/desktop`. |
 | `style`, `class`, `testID`, `accessibilityLabel` | | |
 
@@ -248,6 +251,8 @@ src/
   controller.ts   imperative handle
   GraphView.tsx   the NSH component: canvas, frame loop, touch / mouse / wheel / pinch / keyboard
   GraphLegend.tsx legend component
+  GraphTooltip.tsx the tooltip card
+  tooltip.ts      what the built-in tooltip says (plain TypeScript)
   native.ts       the optional Rust backend's interface and setNativeBackend
   neptune.ts      Amazon Neptune: openCypher and Gremlin results as graph data, an HTTPS client
   sigv4.ts        AWS Signature Version 4 (Neptune's IAM authentication) on WebCrypto
@@ -299,7 +304,9 @@ The package's Rust module, `nsh-graph/native` (source in `native/`), follows gpu
 batched painting. It moves the two hot paths out of QuickJS:
 
 - **`ForceLayout`**: the force simulation, the same forces step for step (the layouts match), at the
-  configured Barnes–Hut accuracy at every size.
+  configured Barnes–Hut accuracy at every size. It keeps the nodes' state between ticks: JS sends only what
+  it changed (a dragged or pinned node, or every node after a layout jumps), and a tick returns only
+  positions, which the painter takes as they are.
 - **`GraphPainter`**: edges and nodes traced as SVG path data, one path per state and color, that the canvas
   draws with a handful of `Path2D` calls instead of several calls per edge and node. Arrows, captions,
   rings and hulls are unchanged.
@@ -323,18 +330,18 @@ with the app's dev profile, about ten times slower. If you use one, add this to 
 opt-level = 3
 ```
 
-Measured in NSH's headless runtime (`nsh test perf`), TypeScript → Rust:
+Measured in NSH 0.7's headless runtime (`nsh test perf`, best of three runs), TypeScript → Rust:
 
 | Graph | Tick | Settles in | Draw |
 |---|---|---|---|
-| Flare imports, 220 / 764 | 13 → 0.6 ms | 3.6 → 0.11 s | |
-| Star, 301 / 300 | 18 → 0.7 ms | 5.1 → 0.16 s | |
-| Scale-free, 1500 / 2997 | 73 → 3.4 ms | 20 → 0.9 s | 18 → 2.6 ms |
-| Scale-free, 5000 / 9997 | 285 → 13.5 ms | (minutes) → 3.6 s | 55 → 9.8 ms |
+| Flare imports, 220 / 764 | 6.9 → 0.2 ms | 1.9 → 0.06 s | |
+| Star, 301 / 300 | 9.5 → 0.2 ms | 2.7 → 0.09 s | |
+| Scale-free, 1500 / 2997 | 42 → 2.1 ms | 11 → 0.52 s | 8.6 → 3.0 ms |
+| Scale-free, 5000 / 9997 | 156 → 8.6 ms | (minutes) → 2.4 s | 33 → 11 ms |
 
-Edge-length spread and crowding are the same both ways. About a third of a 5000-node Rust tick is copying
-positions between JS objects and Rust, and most of the rest is the many-body force; `nsh run perf` shows
-1500 to 10000 nodes either way.
+Edge-length spread and crowding are the same both ways. Keeping the state in Rust took a 5000-node tick from
+11.8 to 8.0 ms, and a tick with the painter's positions from 14.0 to 7.8 ms, measured side by side in one
+process; most of what is left is the many-body force. `nsh run perf` shows 1500 to 10000 nodes either way.
 
 ## Compared with other libraries
 
@@ -342,8 +349,8 @@ positions between JS objects and Rust, and most of the rest is the many-body for
 AntV G6, vis-network, ECharts and d3-force, feature by feature. It also has layout benchmarks run inside NSH's
 runtime (`nsh test bench`), against d3-force, ForceAtlas2, AntV G6's force and Fruchterman layouts
 (@antv/layout) and WebCola. nsh-graph is the fastest on every dataset. With the same forces, it matches
-d3-force's layout quality at 3.8–8.3× the speed, and it lays out 3–12× faster than AntV's layouts with fewer
-edge crossings (AntV force has 2.3–2.5× as many). ForceAtlas2 crosses fewer edges, and WebCola piles up fewer
+d3-force's layout quality at 3.9–8.2× the speed, and it lays out 3–11× faster than AntV's layouts with fewer
+edge crossings (AntV force has 1.7–2.2× as many). ForceAtlas2 crosses fewer edges, and WebCola piles up fewer
 nodes but is far slower.
 
 ## Datasets and gallery
@@ -374,14 +381,13 @@ cargo test                      # the Rust crate on its own
 package the way an app does (`"dependencies": { "nsh-graph": { "path": ".." } }`), so it also builds the crate.
 
 To release: bump `version` in `Cargo.toml`, then `cargo publish` and tag the same version
-(`git tag v0.1.1 && git push --tags`), which is what `nsh add github:JetSquirrel/nsh-graph` installs. Apps update
+(`git tag v0.3.0 && git push --tags`), which is what `nsh add github:JetSquirrel/nsh-graph` installs. Apps update
 with `nsh upgrade nsh-graph`.
 
 ## Roadmap
 
 - Lasso selection (box selection is in)
 - Edge bundling and level-of-detail rendering for graphs of several thousand nodes
-- Keep positions in Rust between ticks, so a native tick no longer copies every node through JS
 
 ## License
 
