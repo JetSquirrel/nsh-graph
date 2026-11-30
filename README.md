@@ -367,6 +367,12 @@ CJK / RTL / emoji captions, and malformed data. `nsh run example/Gallery.tsx` sh
 `datasets.test.ts` checks every dataset in every layout: positions and viewport stay finite, everything ends
 up on screen, and the layout settles. `regressions.test.ts` covers the issues these datasets found.
 
+The gallery also redoes [VivaGraphJS's examples](https://github.com/anvaka/VivaGraphJS/tree/master/examples)
+with generated graphs, and offers 18 of its real graphs (from Les Misérables to the 15,758 stations of the world's
+metros), fetched from GitHub when picked and pinned to one commit (`example/vivagraph-data.ts`). None are stored
+here: each is shown with the source and license its file names. The example app's `nsh.json` grants network
+access to `raw.githubusercontent.com` for this.
+
 ## Develop
 
 ```sh

@@ -5,6 +5,10 @@
   "build": 1,
   "nsh": ">=0.7",
   "window": { "title": "nsh-graph", "defaultSize": { "width": 1180, "height": 760 } },
+  "capabilities": {
+    "application": true,
+    "network": { "hosts": ["raw.githubusercontent.com"] }
+  },
   "resolve": {
     "alias": { "nsh-graph": "../src/index.ts" }
   }

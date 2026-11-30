@@ -51,6 +51,22 @@ describe("colors", () => {
     expect(e.legend(PALETTE_LIGHT).find((l) => l.key === "c")!.color).toBe(before);
   });
 
+  test("the legend shows a category's own color when all its nodes share it, the palette's otherwise", () => {
+    const e = sized();
+    e.setData({
+      nodes: [
+        { id: "1", category: "Red line", color: "#e42313" },
+        { id: "2", category: "Red line", color: "#e42313" },
+        { id: "3", category: "Mixed", color: "#111111" },
+        { id: "4", category: "Mixed" },
+      ],
+      edges: [],
+    });
+    const legend = e.legend(PALETTE_LIGHT);
+    expect(legend.find((l) => l.key === "Red line")!.color).toBe("#e42313");
+    expect(PALETTE_LIGHT).toContain(legend.find((l) => l.key === "Mixed")!.color);
+  });
+
   test("switching colorBy starts the palette over", () => {
     const e = sized();
     e.setData({ nodes: [{ id: "1", category: "A", group: "g1" }, { id: "2", category: "B", group: "g2" }], edges: [] });

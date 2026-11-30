@@ -1957,10 +1957,13 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   /**
    * The categories (or groups) shown, in palette order, with their colors and node counts. Members of
-   * collapsed groups count. With `colorBy: "group"`, custom `setGroupLabel` captions are used as `key`.
+   * collapsed groups count. With `colorBy: "group"`, custom `setGroupLabel` captions are used as `key`. When every
+   * node of an entry has the same color of its own (`node.color`), that is its color, since that is what is drawn.
    */
   legend(palette: readonly string[], other = OTHER): { key: string; color: string; count: number }[] {
-    const counts = new Map<string, { label: string; color: string; count: number; slot: number }>();
+    // `own`: the color every node of the entry has of its own (`node.color`), which is what is drawn; null once
+    // two differ, or one has none, and then the palette's color stands.
+    const counts = new Map<string, { label: string; color: string; count: number; slot: number; own: string | null }>();
     const byGroup = this.options.colorBy === "group";
     this.slots.setCapacity(palette.length);
     for (const n of this.modelNodes) {
@@ -1969,14 +1972,16 @@ export class GraphEngine<N = unknown, E = unknown> {
       if (!entry) {
         const slot = rawKey === "" ? -1 : this.slots.slot(rawKey);
         const label = byGroup && rawKey !== "" ? this.groupLabel(rawKey) : rawKey;
-        entry = { label, color: slot >= 0 ? palette[slot] : other, count: 0, slot: slot >= 0 ? slot : Infinity };
+        entry = { label, color: slot >= 0 ? palette[slot] : other, count: 0, slot: slot >= 0 ? slot : Infinity, own: n.node.color ?? null };
         counts.set(rawKey, entry);
+      } else if (entry.own !== null && entry.own !== n.node.color) {
+        entry.own = null;
       }
       entry.count++;
     }
     return [...counts.values()]
       .sort((a, b) => a.slot - b.slot || naturalCompare(a.label, b.label))
-      .map((v) => ({ key: v.label, color: v.color, count: v.count }));
+      .map((v) => ({ key: v.label, color: v.own ?? v.color, count: v.count }));
   }
 }
 
