@@ -287,7 +287,7 @@ describe("adjacency", () => {
   const rows = (start: Uint32Array, items: Uint32Array) =>
     Array.from({ length: start.length - 1 }, (_, i) => Array.from(items.subarray(start[i], start[i + 1])));
   const build = (n: number, edges: { source: number; target: number }[], chunkMask = 1023) => {
-    const g = adjacencySteps(n, edges, chunkMask);
+    const g = adjacencySteps(n, Uint32Array.from(edges.flatMap((e) => [e.source, e.target])), chunkMask);
     for (;;) {
       const r = g.next();
       if (r.done) return r.value;
@@ -331,5 +331,58 @@ describe("adjacency", () => {
     expect([...f.nodes].map((i) => e.nodes[i].id).sort()).toEqual(["b1", "x", superId("g")].sort());
     // a1→x and a2→x bundle into one, x→a3 stays itself, and a1→b1; edges inside the group are gone.
     expect([...f.edges].map((i) => e.edges[i].bundle?.length ?? 0).sort()).toEqual([1, 1, 2]);
+  });
+});
+
+describe("the data's incidence", () => {
+  const data = (): GraphData => ({
+    nodes: [{ id: "a", group: "g" }, { id: "b", group: "g" }, { id: "c" }, { id: "d" }],
+    edges: [
+      { from: "a", to: "b" },
+      { from: "b", to: "a" },
+      { from: "a", to: "b" },
+      { from: "c", to: "c" },
+      { from: "a", to: "nowhere" },
+      { id: "x", from: "c", to: "a" },
+      { id: "x", from: "a", to: "c" },
+    ],
+  });
+
+  test("parallel edges are numbered per pair in data order; a loop counts once; missing ends are left out", () => {
+    const e = sized();
+    e.setData(data());
+    expect(e.edgesOf("a").map((ed) => ed.id)).toEqual(["a->b#0", "b->a#1", "a->b#2", "x", "x~5"]);
+    expect(e.degree("a")).toBe(5);
+    expect(e.degree("c")).toBe(3);
+    expect(e.edgesOf("c").map((ed) => ed.id)).toEqual(["c->c#0", "x", "x~5"]);
+    expect(e.neighborsOf("a").map((n) => n.id)).toEqual(["b", "c"]);
+    expect(e.neighborsOf("c").map((n) => n.id)).toEqual(["a"]);
+    expect(e.degree("d")).toBe(0);
+    expect(e.edgesOf("d")).toEqual([]);
+    expect(e.degree("nowhere")).toBe(0);
+    expect(e.neighborsOf("nowhere")).toEqual([]);
+  });
+
+  test("collapsing changes nothing; a super node's id has no edges in the data", () => {
+    const e = sized();
+    e.setData(data());
+    e.toggleGroup("g");
+    expect(e.degree("a")).toBe(5);
+    expect(e.neighborsOf("b").map((n) => n.id)).toEqual(["a"]);
+    expect(e.degree(superId("g"))).toBe(0);
+    expect(e.edgesOf(superId("g"))).toEqual([]);
+  });
+
+  test("new data in another order: each node's edges follow it", () => {
+    const e = sized();
+    e.setData(data());
+    const d = data();
+    d.nodes.reverse();
+    d.edges.push({ from: "d", to: "b" });
+    e.setData(d);
+    expect(e.degree("a")).toBe(5);
+    expect(e.degree("d")).toBe(1);
+    expect(e.neighborsOf("b").map((n) => n.id)).toEqual(["a", "d"]);
+    expect(e.edgesOf("d").map((ed) => ed.id)).toEqual(["d->b#0"]);
   });
 });

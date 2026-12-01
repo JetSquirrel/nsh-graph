@@ -18,6 +18,14 @@ export const BUNDLE_PREFIX = SEP + "bundle:";
 
 const PARALLEL_SPACING = 22;
 
+/**
+ * One number per unordered pair of node indices below `n`, to count parallel edges by: a number rather than the
+ * two ids joined, which made a string per edge. Exact while n² stays under 2^53 (n up to 94 million).
+ */
+export function pairKey(a: number, b: number, n: number): number {
+  return a < b ? a * n + b : b * n + a;
+}
+
 /** The synthetic drawn id of a collapsed group's super node. */
 export function superId(group: string): string {
   return SUPER_PREFIX + group;
@@ -31,6 +39,8 @@ export function bundleId(fromId: string, toId: string): string {
 /** A node of the data model as staged for projection (never mutates live `EngineNode` until commit). */
 export interface StagedModelNode<N> {
   ref: EngineNode<N>;
+  /** Its position among the data's nodes (`modelNodes`). */
+  index: number;
   id: string;
   node: GraphNode<N>;
   group: string | null;
@@ -56,16 +66,22 @@ export interface StagedDrawnNode<N> {
 }
 
 /**
- * The drawn graph's adjacency as compressed rows: node i's distinct neighbors (itself left out) are
- * `nbr[nbrStart[i] .. nbrStart[i + 1])` and its incident edges (a loop once) `inc[incStart[i] .. incStart[i + 1])`,
- * both in edge order. Four typed arrays instead of a `Set` and an array per node, which cost about 550 bytes a
- * node in QuickJS: these cost about 8 bytes per edge end.
+ * Each node's incident edges as compressed rows: node i's are `inc[incStart[i] .. incStart[i + 1])`, in edge
+ * order, a loop once (so the row's length is the node's degree). Two typed arrays instead of an array per node
+ * (and a map entry per node when keyed by id), which cost hundreds of bytes a node in QuickJS.
  */
-export interface Adjacency {
-  nbrStart: Uint32Array;
-  nbr: Uint32Array;
+export interface Incidence {
   incStart: Uint32Array;
   inc: Uint32Array;
+}
+
+/**
+ * The drawn graph's adjacency: its `Incidence`, and as compressed rows too, node i's distinct neighbors (itself
+ * left out) `nbr[nbrStart[i] .. nbrStart[i + 1])`, in the order their first edge comes.
+ */
+export interface Adjacency extends Incidence {
+  nbrStart: Uint32Array;
+  nbr: Uint32Array;
 }
 
 export const EMPTY_ADJACENCY: Adjacency = {
@@ -75,19 +91,18 @@ export const EMPTY_ADJACENCY: Adjacency = {
   inc: new Uint32Array(0),
 };
 
-/** Builds the `Adjacency` of `n` nodes and `edges`, yielding every `chunkMask + 1` items of work. */
-export function* adjacencySteps(
-  n: number,
-  edges: readonly { source: number; target: number }[],
-  chunkMask: number,
-): Generator<void, Adjacency, void> {
+/**
+ * Builds the `Incidence` of `n` nodes and the edges `ends` gives (edge k joins `ends[2k]` and `ends[2k + 1]`),
+ * yielding every `chunkMask + 1` items of work.
+ */
+export function* incidenceSteps(n: number, ends: Uint32Array, chunkMask: number): Generator<void, Incidence, void> {
   let work = 0;
-  const m = edges.length;
+  const m = ends.length >> 1;
   const incStart = new Uint32Array(n + 1);
   for (let k = 0; k < m; k++) {
     if ((++work & chunkMask) === 0) yield;
-    const s = edges[k].source;
-    const t = edges[k].target;
+    const s = ends[2 * k];
+    const t = ends[2 * k + 1];
     incStart[s + 1]++;
     if (s !== t) incStart[t + 1]++;
   }
@@ -96,12 +111,19 @@ export function* adjacencySteps(
   const fill = incStart.slice(0, n);
   for (let k = 0; k < m; k++) {
     if ((++work & chunkMask) === 0) yield;
-    const s = edges[k].source;
-    const t = edges[k].target;
+    const s = ends[2 * k];
+    const t = ends[2 * k + 1];
     inc[fill[s]++] = k;
     if (s !== t) inc[fill[t]++] = k;
   }
-  // Neighbors in the order their first edge comes; parallel edges give one. `seen[j] === i`: j is listed for i.
+  return { incStart, inc };
+}
+
+/** Builds the `Adjacency` of `n` nodes and the edges `ends` gives, as `incidenceSteps` does. */
+export function* adjacencySteps(n: number, ends: Uint32Array, chunkMask: number): Generator<void, Adjacency, void> {
+  const { incStart, inc } = yield* incidenceSteps(n, ends, chunkMask);
+  let work = 0;
+  // `seen[j] === i`: j is listed for i already (parallel edges give one neighbor).
   const seen = new Int32Array(n).fill(-1);
   const nbrStart = new Uint32Array(n + 1);
   let nbr = new Uint32Array(inc.length);
@@ -110,8 +132,8 @@ export function* adjacencySteps(
     if ((++work & chunkMask) === 0) yield;
     nbrStart[i] = o;
     for (let p = incStart[i], end = incStart[i + 1]; p < end; p++) {
-      const e = edges[inc[p]];
-      const j = e.source === i ? e.target : e.source;
+      const k = inc[p];
+      const j = ends[2 * k] === i ? ends[2 * k + 1] : ends[2 * k];
       if (j === i || seen[j] === i) continue;
       seen[j] = i;
       nbr[o++] = j;
@@ -134,7 +156,8 @@ export interface StagedProjection<N, E> {
   removed: number;
   supers: Map<string, EngineNode<N>>;
   anchors: Map<string, Pt>;
-  links: { source: number; target: number }[];
+  /** Edge k joins drawn nodes `ends[2k]` and `ends[2k + 1]`: what `ForceSimulation.setGraph` takes. */
+  ends: Uint32Array;
   packedEdges: Uint8Array | null;
   adjacency: Adjacency;
 }
@@ -379,23 +402,27 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
   }
 
   // Number parallel edges and loops, and count degrees as drawn (neighbors and incident edges: `adjacencySteps`).
-  const pairCount = new Map<string, number>();
-  const pairs: string[] = [];
+  const pairCount = new Map<number, number>();
+  const pairs = new Float64Array(edges.length);
   const edgeById = new Map<string, EngineEdge<E>>();
-  for (const e of edges) {
+  const ends = new Uint32Array(edges.length * 2);
+  for (let i = 0; i < edges.length; i++) {
     if ((++work & chunkMask) === 0) yield;
+    const e = edges[i];
     const s = drawn[e.source];
     const t = drawn[e.target];
-    const pair = s.id < t.id ? `${s.id}${SEP}${t.id}` : `${t.id}${SEP}${s.id}`;
+    const pair = pairKey(e.source, e.target, drawn.length);
     const nth = pairCount.get(pair) ?? 0;
     pairCount.set(pair, nth + 1);
     e.loopIndex = nth;
-    pairs.push(pair);
+    pairs[i] = pair;
     edgeById.set(e.id, e);
+    ends[2 * i] = e.source;
+    ends[2 * i + 1] = e.target;
     s.degree++;
     if (s !== t) t.degree++;
   }
-  const adjacency = yield* adjacencySteps(drawn.length, edges, chunkMask);
+  const adjacency = yield* adjacencySteps(drawn.length, ends, chunkMask);
 
   const customEdges: number[] = [];
   for (let i = 0; i < edges.length; i++) {
@@ -410,12 +437,6 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     e.bend = drawn[e.source].id < drawn[e.target].id ? offset : -offset;
   }
   yield;
-
-  const links = new Array<{ source: number; target: number }>(edges.length);
-  for (let i = 0; i < edges.length; i++) {
-    if ((++work & chunkMask) === 0) yield;
-    links[i] = { source: edges[i].source, target: edges[i].target };
-  }
 
   let packedEdges: Uint8Array | null = null;
   if (packForPainter) {
@@ -444,7 +465,7 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     removed,
     supers,
     anchors,
-    links,
+    ends,
     packedEdges,
     adjacency,
   };

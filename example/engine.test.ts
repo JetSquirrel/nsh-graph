@@ -38,6 +38,25 @@ describe("simulation", () => {
     expect(ticks).toBeLessThan(400);
   });
 
+  test("links given as their ends lay out as link objects do; links to no node are left out", () => {
+    const make = () => Array.from({ length: 30 }, (_, i) => ({ x: i, y: i % 5, vx: 0, vy: 0, fx: null, fy: null, r: 10, group: null }));
+    const objects = make();
+    const packed = make();
+    const a = new ForceSimulation();
+    const b = new ForceSimulation();
+    const links = objects.slice(1).map((_, i) => ({ source: i, target: i + 1 }));
+    a.setGraph(objects, [...links, { source: 3, target: 99 }, { source: -1, target: 2 }, { source: NaN, target: 4 }]);
+    const ends = new Uint32Array(links.length * 2 + 2);
+    links.forEach((l, i) => { ends[2 * i] = l.source; ends[2 * i + 1] = l.target; });
+    ends[ends.length - 2] = 5;
+    ends[ends.length - 1] = 30; // no node 30
+    b.setGraph(packed, ends);
+    for (let t = 0; t < 50; t++) { a.tick(); b.tick(); }
+    expect(packed.map((n) => [n.x, n.y])).toEqual(objects.map((n) => [n.x, n.y]));
+    expect(b.links.slice(0, 2)).toEqual([{ source: 0, target: 1 }, { source: 1, target: 2 }]);
+    expect(b.links.length).toBe(links.length + 1);
+  });
+
   test("keeps nodes apart and linked nodes closer than unlinked ones", () => {
     const engine = sized();
     engine.setData(chain(25));

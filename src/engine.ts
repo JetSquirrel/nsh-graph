@@ -12,9 +12,12 @@ import {
   centroid,
   collectGroupMembers,
   groupIdsOf,
+  incidenceSteps,
+  pairKey,
   projectDrawnGraphSteps,
   superId as groupSuperId,
   type Adjacency,
+  type Incidence,
   type StagedDrawnNode,
   type StagedModelNode,
   type StagedProjection,
@@ -45,7 +48,10 @@ import type {
 
 export interface EngineNode<N = unknown> extends SimNode {
   id: string;
+  /** Its position among the drawn nodes (`nodes`). */
   index: number;
+  /** Its position among the data's nodes (`modelNodes`); -1 for a super node. */
+  modelIndex: number;
   node: GraphNode<N>;
   degree: number;
   category: string;
@@ -153,8 +159,7 @@ interface StagedModel<N, E> {
   model: Map<string, StagedModelNode<N>>;
   modelNodes: StagedModelNode<N>[];
   modelEdges: ResolvedEdge<E>[];
-  modelDegree: Map<string, number>;
-  modelIncident: Map<string, ResolvedEdge<E>[]>;
+  modelIncidence: Incidence;
   collapsed: Set<string>;
 }
 
@@ -237,9 +242,11 @@ export class GraphEngine<N = unknown, E = unknown> {
   private modelNodes: EngineNode<N>[] = [];
   /** Every edge of the data with both ends present, its id resolved. */
   private modelEdges: ResolvedEdge<E>[] = [];
-  private modelDegree = new Map<string, number>();
-  /** Incident resolved edges per data node id, for O(deg) `edgesOf` / `neighborsOf`. */
-  private modelIncident = new Map<string, ResolvedEdge<E>[]>();
+  /**
+   * Each data node's incident edges (indices into `modelEdges`) by its `modelIndex`, for O(deg) `degree`,
+   * `edgesOf` and `neighborsOf`.
+   */
+  private modelIncidence: Incidence = EMPTY_ADJACENCY;
   /** The collapsed groups, and their super nodes. */
   private collapsed = new Set<string>();
   private supers = new Map<string, EngineNode<N>>();
@@ -464,6 +471,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       const ref = existing ?? newEngineNode<N>(node.id, node);
       const staged: StagedModelNode<N> = {
         ref,
+        index: modelNodes.length,
         id: node.id,
         node,
         group: node.group ?? null,
@@ -475,40 +483,9 @@ export class GraphEngine<N = unknown, E = unknown> {
       modelNodes.push(staged);
     }
 
-    // Edges: drop those with a missing end, and give each a unique id (parallel ones are numbered).
-    const modelEdges: ResolvedEdge<E>[] = [];
-    const ids = new Set<string>();
-    const pairCount = new Map<string, number>();
-    const degree = new Map<string, number>();
-    const incident = new Map<string, ResolvedEdge<E>[]>();
-    for (const edge of data.edges) {
-      if ((++work & CHUNK_MASK) === 0) yield;
-      if (!model.has(edge.from) || !model.has(edge.to)) continue;
-      const pair = edge.from < edge.to ? `${edge.from}${SEP}${edge.to}` : `${edge.to}${SEP}${edge.from}`;
-      const nth = pairCount.get(pair) ?? 0;
-      pairCount.set(pair, nth + 1);
-      let id = edge.id ?? `${edge.from}->${edge.to}#${nth}`;
-      if (ids.has(id)) {
-        const base = id;
-        let suffix = modelEdges.length;
-        do {
-          id = `${base}~${suffix++}`;
-        } while (ids.has(id));
-      }
-      ids.add(id);
-      const resolved: ResolvedEdge<E> = edge.id === id ? (edge as ResolvedEdge<E>) : { ...edge, id };
-      modelEdges.push(resolved);
-      degree.set(edge.from, (degree.get(edge.from) ?? 0) + 1);
-      const fromList = incident.get(edge.from);
-      if (fromList) fromList.push(resolved);
-      else incident.set(edge.from, [resolved]);
-      if (edge.to !== edge.from) {
-        degree.set(edge.to, (degree.get(edge.to) ?? 0) + 1);
-        const toList = incident.get(edge.to);
-        if (toList) toList.push(resolved);
-        else incident.set(edge.to, [resolved]);
-      }
-    }
+    // In a generator of its own, so what it needs only while it works (a set of every edge id, a count per
+    // pair of nodes) is gone before the layout starts, which is when a load needs the most memory.
+    const { modelEdges, incidence } = yield* resolveEdgesSteps<N, E>(data.edges, model, modelNodes.length);
 
     // Groups that are gone are no longer collapsed (staged; live `this.collapsed` stays untouched until commit).
     const present = groupIdsOf(modelNodes);
@@ -516,7 +493,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     for (const g of this.collapsed) if (present.has(g)) collapsed.add(g);
 
     yield* this.stageAndCommit(
-      { model, modelNodes, modelEdges, modelDegree: degree, modelIncident: incident, collapsed },
+      { model, modelNodes, modelEdges, modelIncidence: incidence, collapsed },
       null,
     );
   }
@@ -535,6 +512,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       const n = this.modelNodes[i];
       const staged: StagedModelNode<N> = {
         ref: n,
+        index: i,
         id: n.id,
         node: n.node,
         group: n.group,
@@ -551,8 +529,7 @@ export class GraphEngine<N = unknown, E = unknown> {
           model,
           modelNodes,
           modelEdges: this.modelEdges,
-          modelDegree: this.modelDegree,
-          modelIncident: this.modelIncident,
+          modelIncidence: this.modelIncidence,
           collapsed: new Set(this.collapsed),
         },
         alpha,
@@ -607,6 +584,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       ref.node = m.node;
       ref.group = m.group;
       ref.category = m.category;
+      ref.modelIndex = i;
       model.set(m.id, ref);
       modelNodes[i] = ref;
     }
@@ -642,8 +620,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.model = model;
     this.modelNodes = modelNodes;
     this.modelEdges = stagedModel.modelEdges;
-    this.modelDegree = stagedModel.modelDegree;
-    this.modelIncident = stagedModel.modelIncident;
+    this.modelIncidence = stagedModel.modelIncidence;
     this.collapsed = stagedModel.collapsed;
     this.supers = proj.supers;
     this.anchors = proj.anchors;
@@ -668,7 +645,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.radiiVersion++;
     this.edgesVersion++;
 
-    this.sim.setGraph(nodes, proj.links);
+    this.sim.setGraph(nodes, proj.ends);
 
     // Clear hover (notifying listeners) and reconcile selection.
     const hadHover = this.hovered !== null;
@@ -1926,14 +1903,15 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   /** A node's degree, neighbors and edges in the data, whatever is collapsed. */
   degree(id: string): number {
-    return this.modelDegree.get(id) ?? 0;
+    const [p, end] = this.modelRow(id);
+    return end - p;
   }
 
   neighborsOf(id: string): GraphNode<N>[] {
-    const inc = this.modelIncident.get(id);
-    if (!inc) return [];
+    const { inc } = this.modelIncidence;
     const seen = new Set<string>();
-    for (const e of inc) {
+    for (let [p, end] = this.modelRow(id); p < end; p++) {
+      const e = this.modelEdges[inc[p]];
       if (e.from === id && e.to !== id) seen.add(e.to);
       else if (e.to === id && e.from !== id) seen.add(e.from);
     }
@@ -1941,8 +1919,18 @@ export class GraphEngine<N = unknown, E = unknown> {
   }
 
   edgesOf(id: string): ResolvedEdge<E>[] {
-    const inc = this.modelIncident.get(id);
-    return inc ? inc.slice() : [];
+    const { inc } = this.modelIncidence;
+    const edges: ResolvedEdge<E>[] = [];
+    for (let [p, end] = this.modelRow(id); p < end; p++) edges.push(this.modelEdges[inc[p]]);
+    return edges;
+  }
+
+  /** Where data node `id`'s incident edges are in `modelIncidence.inc` (empty when it is not in the data). */
+  private modelRow(id: string): [number, number] {
+    const i = this.model.get(id)?.modelIndex ?? -1;
+    const { incStart } = this.modelIncidence;
+    if (i < 0 || i + 1 >= incStart.length) return [0, 0];
+    return [incStart[i], incStart[i + 1]];
   }
 
   /** The key a node is colored by (a super node: its group, or its members' most common category). */
@@ -2121,10 +2109,52 @@ export function mergeGraphData<N, E>(data: GraphDataInput<N, E>, more: GraphData
   return { nodes: [...nodes.values()], edges: [...edges.values()] };
 }
 
+/**
+ * The data's edges with both ends among the `n` staged nodes, each with a unique id (parallel ones are numbered
+ * per pair of nodes), and each node's incident edges.
+ */
+function* resolveEdgesSteps<N, E>(
+  edges: readonly GraphEdge<E>[],
+  model: ReadonlyMap<string, StagedModelNode<N>>,
+  n: number,
+): Generator<void, { modelEdges: ResolvedEdge<E>[]; incidence: Incidence }, void> {
+  const modelEdges: ResolvedEdge<E>[] = [];
+  const ids = new Set<string>();
+  const pairCount = new Map<number, number>();
+  let ends = new Uint32Array(edges.length * 2);
+  let work = 0;
+  for (const edge of edges) {
+    if ((++work & CHUNK_MASK) === 0) yield;
+    const from = model.get(edge.from);
+    const to = model.get(edge.to);
+    if (!from || !to) continue;
+    const pair = pairKey(from.index, to.index, n);
+    const nth = pairCount.get(pair) ?? 0;
+    pairCount.set(pair, nth + 1);
+    let id = edge.id ?? `${edge.from}->${edge.to}#${nth}`;
+    if (ids.has(id)) {
+      const base = id;
+      let suffix = modelEdges.length;
+      do {
+        id = `${base}~${suffix++}`;
+      } while (ids.has(id));
+    }
+    ids.add(id);
+    const resolved: ResolvedEdge<E> = edge.id === id ? (edge as ResolvedEdge<E>) : { ...edge, id };
+    ends[2 * modelEdges.length] = from.index;
+    ends[2 * modelEdges.length + 1] = to.index;
+    modelEdges.push(resolved);
+  }
+  if (ends.length > modelEdges.length * 2) ends = ends.slice(0, modelEdges.length * 2);
+  const incidence = yield* incidenceSteps(n, ends, CHUNK_MASK);
+  return { modelEdges, incidence };
+}
+
 function newEngineNode<N>(id: string, node: GraphNode<N>): EngineNode<N> {
   return {
     id,
     index: 0,
+    modelIndex: -1,
     node,
     x: NaN,
     y: NaN,

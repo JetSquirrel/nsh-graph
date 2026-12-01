@@ -32,21 +32,21 @@ export function* pivotLayout(
   // Pivots, picked max-min: each next one is the node farthest from those picked so far. The first is the
   // busiest node. Fewer pivots on big graphs: the products below grow with their square.
   const k = Math.min(n, n > 10_000 ? 16 : n > 1000 ? 24 : 32);
-  const dist = new Float64Array(k * n); // dist[p * n + i]: from pivot p to node i
+  // c[i * k + p]: from pivot p to node i, then squared and centered in place (one n × k matrix, not two).
+  const c = new Float64Array(n * k);
   const nearest = new Float64Array(n).fill(Infinity);
   const queue = new Int32Array(n);
   let pivot = 0;
   for (let i = 1; i < n; i++) if (start[i + 1] - start[i] > start[pivot + 1] - start[pivot]) pivot = i;
   for (let p = 0; p < k; p++) {
-    pivot = bfs(n, start, adj, pivot, dist, p * n, queue, nearest);
+    pivot = bfs(n, start, adj, pivot, c, p, k, queue, nearest);
     yield;
   }
 
   // Squared distances, double centered: c[i][p] = -1/2 (d² - row mean - column mean + grand mean).
-  const c = new Float64Array(n * k); // c[i * k + p]
   const colMean = new Float64Array(k);
   const rowMean = new Float64Array(n);
-  const grand = squares(n, k, dist, c, rowMean, colMean);
+  const grand = squares(n, k, c, rowMean, colMean);
   yield;
   for (let i = 0; i < n; i += ROWS) {
     center(Math.min(n, i + ROWS), i, k, c, rowMean, colMean, grand);
@@ -98,29 +98,29 @@ function adjacency(n: number, ends: ArrayLike<number>) {
 }
 
 /**
- * Breadth-first distances from `pivot` into dist[row ..]; nodes it cannot reach (other components) get a little
- * more than the farthest it can, so they start apart. Updates `nearest` (each node's distance to the closest
- * pivot so far) and returns the next pivot: the node farthest from all of them.
+ * Breadth-first distances from `pivot` into column `col` of dist (node i's at `dist[i * k + col]`); nodes it cannot
+ * reach (other components) get a little more than the farthest it can, so they start apart. Updates `nearest`
+ * (each node's distance to the closest pivot so far) and returns the next pivot: the node farthest from all of them.
  */
 function bfs(
   n: number, start: Int32Array, adj: Int32Array, pivot: number,
-  dist: Float64Array, row: number, queue: Int32Array, nearest: Float64Array,
+  dist: Float64Array, col: number, k: number, queue: Int32Array, nearest: Float64Array,
 ): number {
   var i, v, w, e, e1, d;
-  for (i = 0; i < n; i++) dist[row + i] = -1;
-  dist[row + pivot] = 0;
+  for (i = 0; i < n; i++) dist[i * k + col] = -1;
+  dist[pivot * k + col] = 0;
   var head = 0;
   var tail = 0;
   var far = 0;
   queue[tail++] = pivot;
   while (head < tail) {
     v = queue[head++];
-    d = dist[row + v] + 1;
+    d = dist[v * k + col] + 1;
     e1 = start[v + 1];
     for (e = start[v]; e < e1; e++) {
       w = adj[e];
-      if (dist[row + w] >= 0) continue;
-      dist[row + w] = d;
+      if (dist[w * k + col] >= 0) continue;
+      dist[w * k + col] = d;
       if (d > far) far = d;
       queue[tail++] = w;
     }
@@ -128,8 +128,8 @@ function bfs(
   var next = pivot;
   var best = -1;
   for (i = 0; i < n; i++) {
-    d = dist[row + i];
-    if (d < 0) dist[row + i] = d = far + 1;
+    d = dist[i * k + col];
+    if (d < 0) dist[i * k + col] = d = far + 1;
     if (d < nearest[i]) nearest[i] = d;
     if (nearest[i] > best) {
       best = nearest[i];
@@ -139,15 +139,14 @@ function bfs(
   return next;
 }
 
-/** Squared distances into c (row per node), with their row, column and grand means. */
-function squares(n: number, k: number, dist: Float64Array, c: Float64Array, rowMean: Float64Array, colMean: Float64Array): number {
-  var p, i, d, sum, row;
+/** Squares the distances in c (row per node) in place, and gives their row, column and grand means. */
+function squares(n: number, k: number, c: Float64Array, rowMean: Float64Array, colMean: Float64Array): number {
+  var p, i, d, sum;
   var grand = 0;
   for (p = 0; p < k; p++) {
     sum = 0;
-    row = p * n;
     for (i = 0; i < n; i++) {
-      d = dist[row + i];
+      d = c[i * k + p];
       d *= d;
       c[i * k + p] = d;
       sum += d;
