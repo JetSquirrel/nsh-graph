@@ -36,13 +36,20 @@ test("the generated graphs are well formed and the sizes VivaGraph's examples us
 test("the gallery shows each VivaGraph example, switches to dark, and grows the dynamic graph on a tap", async () => {
   const app = await open("./Gallery.tsx", { width: 1200, height: 800 });
   await app.waitFor("id:graph");
+  const pick = async (testID: string) => {
+    await app.press("id:ds-picker");
+    await app.waitFor("id:ds-popover");
+    await app.press("id:filter-viva-examples");
+    await app.waitFor(`id:${testID}`);
+    await app.press(`id:${testID}`);
+  };
   const stats = () => app.texts().find((t) => / nodes · /.test(t)) ?? "";
   for (const id of ["viva-hello", "viva-groups", "viva-lattice"]) {
-    await app.press(`id:ds-${id}`);
+    await pick(`ds-${id}`);
     await app.wait(300);
     expect(app.shows("id:graph")).toBe(true);
   }
-  await app.press("id:ds-viva-groups");
+  await pick("ds-viva-groups");
   await app.wait(200);
   expect(stats()).toMatch(/^1440 nodes/);
   expect(app.texts()).toContain("Design");
@@ -52,11 +59,47 @@ test("the gallery shows each VivaGraph example, switches to dark, and grows the 
   expect(app.shows("id:graph")).toBe(true);
   await app.press("id:dark");
 
-  await app.press("id:ds-viva-dynamic");
+  await pick("ds-viva-dynamic");
   await app.wait(300);
   expect(stats()).toMatch(/^1 nodes/);
   // The only node sits at the middle of the view: tap it.
   await app.drag("id:graph", {}); // a tap on the middle
   await app.wait(300);
   expect(stats()).toMatch(/^4 nodes · 3 edges/);
+}, 60_000);
+
+test("the gallery picker searches, steps with prev/next, and collapses long legends", async () => {
+  const app = await open("./Gallery.tsx", { width: 1200, height: 800 });
+  await app.waitFor("id:graph");
+  const stats = () => app.texts().find((t) => / nodes · /.test(t)) ?? "";
+
+  // Next button moves from Karate club (34) to Les Misérables (77), which has 11 groups (> 8) so the legend collapses.
+  await app.press("id:ds-next");
+  await app.wait(300);
+  expect(stats()).toMatch(/^77 nodes/);
+  expect(app.shows("id:legend-toggle")).toBe(true);
+  expect(app.texts().some((t) => /^\+\d+ more$/.test(t))).toBe(true);
+  await app.press("id:legend-toggle");
+  await app.wait(100);
+  expect(app.texts()).toContain("Show less");
+  await app.press("id:legend-toggle");
+  await app.wait(100);
+  expect(app.texts().some((t) => /^\+\d+ more$/.test(t))).toBe(true);
+
+  // Prev button returns to Karate club (34).
+  await app.press("id:ds-prev");
+  await app.wait(300);
+  expect(stats()).toMatch(/^34 nodes/);
+
+  // Searching inside the picker narrows the list and picks the matching graph.
+  await app.press("id:ds-picker");
+  await app.waitFor("id:ds-search");
+  await app.type("id:ds-search", "lattice");
+  await app.wait(100);
+  expect(app.shows("id:ds-viva-lattice")).toBe(true);
+  expect(app.shows("id:ds-karate")).toBe(false);
+  await app.press("id:ds-viva-lattice");
+  await app.wait(300);
+  expect(app.shows("id:ds-popover")).toBe(false);
+  expect(stats()).toMatch(/^900 nodes/);
 }, 60_000);

@@ -78,10 +78,16 @@ test("the gallery offers VivaGraphJS's graphs and says so when one cannot be fet
   // Tests run with no network: the fetch fails, and the gallery must say so and keep working.
   const app = await open("./Gallery.tsx", { width: 1300, height: 800 });
   await app.waitFor("id:graph");
+  await app.press("id:ds-picker");
+  await app.waitFor("id:ds-search");
+  await app.type("id:ds-search", "influenced");
+  await app.waitFor("id:data-influence");
   expect(app.shows("id:data-influence")).toBe(true);
   await app.press("id:data-influence");
   await app.waitUntil(() => app.texts().some((t) => t.startsWith("Could not load influence")), { timeout: 10_000 });
   // Another dataset still works.
+  await app.press("id:ds-picker");
+  await app.waitFor("id:ds-karate");
   await app.press("id:ds-karate");
   await app.wait(200);
   expect(app.texts().some((t) => t.startsWith("Could not load"))).toBe(false);

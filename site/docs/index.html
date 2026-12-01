@@ -1,0 +1,791 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docs · nsh-graph</title>
+<meta name="description" content="Complete documentation and API reference for nsh-graph: GraphView props, GraphController, layouts, communities, GraphLegend, GraphTooltip, Amazon Neptune, Rust backend, and headless use.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M9 9L23 12L14 24Z' stroke='%23898781' stroke-width='2' fill='none'/%3E%3Ccircle cx='9' cy='9' r='5' fill='%232a78d6'/%3E%3Ccircle cx='23' cy='12' r='5' fill='%23eb6834'/%3E%3Ccircle cx='14' cy='24' r='5' fill='%231baf7a'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #fbfaf8;
+    --surface: #ffffff;
+    --surface-2: #f3f1ed;
+    --text: #1b1a18;
+    --muted: #64615b;
+    --border: #e4e1db;
+    --edge: #b9b5ad;
+    --c1: #2a78d6; --c2: #eb6834; --c3: #1baf7a; --c4: #eda100;
+    --c5: #e87ba4; --c6: #008300; --c7: #6250d6; --c8: #e34948;
+    --code-bg: #f3f1ed;
+    --tok-k: #6250d6; --tok-s: #008300; --tok-c: #8a867e; --tok-t: #2a78d6;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121211;
+      --surface: #1b1b19;
+      --surface-2: #232320;
+      --text: #ecebe8;
+      --muted: #a29f98;
+      --border: #2f2e2b;
+      --edge: #55534e;
+      --c1: #3987e5; --c2: #d95926; --c3: #199e70; --c4: #c98500;
+      --c5: #d55181; --c6: #0ca30c; --c7: #9085e9; --c8: #e66767;
+      --code-bg: #1b1b19;
+      --tok-k: #a99ff0; --tok-s: #6fcf7a; --tok-c: #7c7972; --tok-t: #6aa8f0;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15.5px/1.65 var(--sans); -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--c1); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: var(--mono); font-size: 0.86em; }
+  :not(pre) > code { background: var(--surface-2); padding: .12em .38em; border-radius: 4px; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  /* top nav */
+  header.nav {
+    position: sticky; top: 0; z-index: 20;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  header.nav .wrap { display: flex; align-items: center; gap: 24px; height: 56px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; color: var(--text); letter-spacing: -.01em; }
+  .brand:hover { text-decoration: none; }
+  .brand svg { width: 22px; height: 22px; }
+  header.nav nav { display: flex; gap: 20px; margin-left: auto; font-size: 14px; }
+  header.nav nav a { color: var(--muted); }
+  header.nav nav a:hover, header.nav nav a.active { color: var(--text); text-decoration: none; }
+  header.nav nav a.active { font-weight: 600; }
+
+  /* layout */
+  .docs-shell {
+    display: grid;
+    grid-template-columns: 230px minmax(0, 1fr);
+    gap: 48px;
+    padding: 36px 0 72px;
+    align-items: start;
+  }
+
+  /* sidebar */
+  aside.toc {
+    position: sticky; top: 80px;
+    max-height: calc(100vh - 104px);
+    overflow-y: auto;
+    padding-right: 12px;
+    font-size: 13.5px;
+  }
+  .toc-group { margin-bottom: 18px; }
+  .toc-title {
+    font: 600 11px/1.2 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--muted);
+    margin: 0 0 8px;
+    padding-left: 10px;
+  }
+  .toc a {
+    display: block;
+    padding: 4px 10px;
+    border-radius: 6px;
+    color: var(--muted);
+    line-height: 1.45;
+    border-left: 2px solid transparent;
+  }
+  .toc a:hover { color: var(--text); background: var(--surface-2); text-decoration: none; }
+  .toc a.current {
+    color: var(--text);
+    font-weight: 600;
+    background: color-mix(in srgb, var(--c1) 9%, transparent);
+    border-left-color: var(--c1);
+    border-radius: 0 6px 6px 0;
+  }
+
+  /* mobile toc */
+  .mobile-toc {
+    display: none;
+    margin-bottom: 24px;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  .mobile-toc summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+  .mobile-toc .links { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; font-size: 13.5px; }
+
+  /* prose */
+  article.content { max-width: 790px; min-width: 0; }
+  .doc-header { padding-bottom: 24px; border-bottom: 1px solid var(--border); margin-bottom: 36px; }
+  .eyebrow { font: 500 12.5px/1 var(--mono); color: var(--muted); letter-spacing: .02em; }
+  h1 { font-size: clamp(30px, 4.5vw, 42px); line-height: 1.1; letter-spacing: -.03em; margin: 10px 0 12px; }
+  .lede { font-size: 17px; color: var(--muted); margin: 0 0 18px; }
+  .quick-links { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 12px; border-radius: 7px; font-size: 13.5px; font-weight: 500;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  }
+  .pill:hover { border-color: var(--edge); text-decoration: none; }
+
+  section.doc-sec { padding-top: 44px; scroll-margin-top: 72px; }
+  section.doc-sec:first-of-type { padding-top: 0; }
+  h2 {
+    font-size: 24px; letter-spacing: -.02em; line-height: 1.25;
+    margin: 0 0 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border);
+  }
+  h3 { font-size: 17px; letter-spacing: -.01em; margin: 28px 0 10px; scroll-margin-top: 72px; }
+  p { margin: 0 0 14px; color: var(--text); }
+  p.muted, .note { color: var(--muted); font-size: 14px; }
+  ul.list { margin: 0 0 16px; padding-left: 20px; }
+  ul.list li { margin: 6px 0; }
+  ul.list li b { font-weight: 600; }
+
+  /* code blocks */
+  .code-wrap { position: relative; margin: 14px 0 20px; }
+  pre {
+    margin: 0; padding: 16px 18px; background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 10px; overflow-x: auto; line-height: 1.6;
+  }
+  .copy-btn {
+    position: absolute; top: 9px; right: 9px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+    border-radius: 6px; font: 12px var(--sans); padding: 4px 9px; cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--edge); }
+  .k { color: var(--tok-k); } .s { color: var(--tok-s); } .c { color: var(--tok-c); } .t { color: var(--tok-t); }
+
+  /* tables */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    margin: 14px 0 20px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  th { font-weight: 600; color: var(--muted); font-size: 12.5px; background: var(--surface-2); }
+  td.num, th.num { text-align: right; font-family: var(--mono); }
+  td:first-child { white-space: nowrap; }
+
+  /* callout */
+  .callout {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--c1);
+    border-radius: 8px;
+    background: var(--surface);
+    padding: 12px 16px;
+    margin: 16px 0 20px;
+    font-size: 14px;
+  }
+  .callout p:last-child { margin-bottom: 0; }
+  .callout.warn { border-left-color: var(--c4); }
+
+  kbd {
+    font: 12px var(--mono); padding: 1px 6px; border-radius: 4px;
+    border: 1px solid var(--border); border-bottom-width: 2px; background: var(--surface);
+  }
+
+  /* palette swatches */
+  .palette-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin: 12px 0 18px; }
+  .swatch { border-radius: 6px; padding: 8px 6px; font: 11px var(--mono); color: #fff; text-align: center; }
+
+  footer { border-top: 1px solid var(--border); padding: 28px 0 40px; color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; }
+
+  @media (max-width: 900px) {
+    .docs-shell { grid-template-columns: 1fr; gap: 0; padding-top: 24px; }
+    aside.toc { display: none; }
+    .mobile-toc { display: block; }
+  }
+  @media (max-width: 640px) {
+    .wrap { padding: 0 16px; }
+    header.nav nav a.opt { display: none; }
+    .palette-grid { grid-template-columns: repeat(4, 1fr); }
+    td:first-child { white-space: normal; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="../">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 9L23 12L14 24Z" stroke="var(--edge)" stroke-width="2" fill="none"/><circle cx="9" cy="9" r="5" fill="var(--c1)"/><circle cx="23" cy="12" r="5" fill="var(--c2)"/><circle cx="14" cy="24" r="5" fill="var(--c3)"/></svg>
+      nsh-graph
+    </a>
+    <nav>
+      <a href="../" class="opt">Overview</a>
+      <a href="../demo/">Demo</a>
+      <a href="../gallery/">Gallery</a>
+      <a href="./" class="active">Docs</a>
+      <a href="https://github.com/JetSquirrel/nsh-graph">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="docs-shell">
+    <aside class="toc" aria-label="Documentation sections">
+      <div class="toc-group">
+        <div class="toc-title">Getting Started</div>
+        <a href="#install">Install</a>
+        <a href="#quick-start">Quick start</a>
+        <a href="#data-model">Data model</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-title">Core API</div>
+        <a href="#graph-view">GraphView props</a>
+        <a href="#layouts">Layouts &amp; forces</a>
+        <a href="#interaction">Interaction &amp; keyboard</a>
+        <a href="#controller">Controller</a>
+        <a href="#components">Legend &amp; Tooltip</a>
+        <a href="#communities">Communities</a>
+      </div>
+      <div class="toc-group">
+        <div class="toc-title">Integrations &amp; Scale</div>
+        <a href="#neptune">Amazon Neptune</a>
+        <a href="#rust-backend">Rust backend</a>
+        <a href="#headless">Headless use</a>
+        <a href="#performance">Performance</a>
+      </div>
+    </aside>
+
+    <article class="content">
+      <details class="mobile-toc">
+        <summary>On this page</summary>
+        <div class="links">
+          <a href="#install">Install</a>
+          <a href="#quick-start">Quick start</a>
+          <a href="#data-model">Data model</a>
+          <a href="#graph-view">GraphView props</a>
+          <a href="#layouts">Layouts &amp; forces</a>
+          <a href="#interaction">Interaction</a>
+          <a href="#controller">Controller</a>
+          <a href="#components">Legend &amp; Tooltip</a>
+          <a href="#communities">Communities</a>
+          <a href="#neptune">Amazon Neptune</a>
+          <a href="#rust-backend">Rust backend</a>
+          <a href="#headless">Headless</a>
+          <a href="#performance">Performance</a>
+        </div>
+      </details>
+
+      <div class="doc-header">
+        <div class="eyebrow">Documentation · v0.3.0 · Native Shell 0.7+</div>
+        <h1>nsh-graph Reference</h1>
+        <p class="lede">
+          Interactive network graphs on Native Shell's native <code>&lt;Canvas&gt;</code>, with a zero-dependency TypeScript engine and an opt-in Rust backend for large graphs.
+        </p>
+        <div class="quick-links">
+          <a class="pill" href="../demo/">Live demo →</a>
+          <a class="pill" href="../gallery/">Dataset gallery →</a>
+          <a class="pill" href="https://github.com/JetSquirrel/nsh-graph/blob/main/docs/comparison.md">Benchmarks &amp; comparison</a>
+        </div>
+      </div>
+
+      <!-- INSTALL -->
+      <section class="doc-sec" id="install">
+        <h2>Install</h2>
+        <p>
+          <code>nsh-graph</code> ships as an <a href="https://nsh.dev/versions/main/docs/nshm/">nshm</a>: a single package containing the TSX view and its optional Rust backend.
+        </p>
+        <div class="code-wrap">
+          <pre><code>nsh add nsh-graph                    <span class="c"># from crates.io</span>
+nsh add github:JetSquirrel/nsh-graph <span class="c"># or directly from GitHub</span></code></pre>
+          <button class="copy-btn" type="button" data-copy="nsh add nsh-graph">Copy</button>
+        </div>
+        <p>
+          This adds <code>nsh-graph</code> to <code>nsh.json</code> and pins it in <code>nsh.lock</code>. Import components and helpers from <code>"nsh-graph"</code> and, optionally, the Rust backend from <code>"nsh-graph/native"</code>.
+        </p>
+        <div class="callout">
+          <p><strong>Requirements:</strong> Native Shell 0.7 or later (<code>nsh-core</code> 0.7). Because the package includes a Rust crate, apps build with the Rust toolchain (plus the <code>wasm32-unknown-unknown</code> target for web builds).</p>
+        </div>
+      </section>
+
+      <!-- QUICK START -->
+      <section class="doc-sec" id="quick-start">
+        <h2>Quick start</h2>
+        <p>
+          Pass <code>data</code> and a controller from <code>createGraphController()</code>. Give <code>&lt;GraphView&gt;</code> a size via <code>flex: 1</code> or an explicit height.
+        </p>
+        <div class="code-wrap">
+          <pre><code><span class="k">import</span> { mount, signal, View } <span class="k">from</span> <span class="s">"nsh"</span>;
+<span class="k">import</span> {
+  GraphView,
+  GraphLegend,
+  createGraphController,
+  mergeGraphData,
+} <span class="k">from</span> <span class="s">"nsh-graph"</span>;
+
+<span class="k">function</span> <span class="t">App</span>() {
+  <span class="k">const</span> graph = <span class="t">createGraphController</span>();
+  <span class="k">const</span> data = <span class="t">signal</span>({
+    nodes: [
+      { id: <span class="s">"a"</span>, caption: <span class="s">"Alice"</span>, category: <span class="s">"Person"</span>, group: <span class="s">"team"</span> },
+      { id: <span class="s">"x"</span>, caption: <span class="s">"Acme"</span>,  category: <span class="s">"Company"</span>, group: <span class="s">"team"</span> },
+    ],
+    edges: [{ from: <span class="s">"a"</span>, to: <span class="s">"x"</span>, caption: <span class="s">"WORKS_AT"</span> }],
+  });
+
+  <span class="k">return</span> (
+    &lt;<span class="t">View</span> style={{ flex: 1 }}&gt;
+      &lt;<span class="t">GraphView</span>
+        data={data()}
+        controller={graph}
+        layout=<span class="s">"force"</span>
+        edgeLabels
+        onSelectionChange={(sel) =&gt; console.<span class="t">log</span>(sel)}
+        onNodeActivate={<span class="k">async</span> (node) =&gt; {
+          <span class="k">const</span> more = <span class="k">await</span> <span class="t">loadNeighbors</span>(node.id);
+          data.<span class="t">update</span>((d) =&gt; <span class="t">mergeGraphData</span>(d, more));
+        }}
+        style={{ flex: 1 }}
+      /&gt;
+      &lt;<span class="t">GraphLegend</span> controller={graph} maxItems={8} style={{ padding: 12 }} /&gt;
+    &lt;/<span class="t">View</span>&gt;
+  );
+}
+
+<span class="t">mount</span>(App);</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+      </section>
+
+      <!-- DATA MODEL -->
+      <section class="doc-sec" id="data-model">
+        <h2>Data model</h2>
+        <p>
+          The data shape follows Neo4j NVL and <code>gpui-graph</code>. Updates to <code>data</code> are diffed by node <code>id</code>, so existing nodes preserve their positions, pins, and selection while newly added nodes spawn beside a connected neighbor.
+        </p>
+        <div class="code-wrap">
+          <pre><code><span class="k">interface</span> <span class="t">GraphNode</span>&lt;T = unknown&gt; {
+  id: <span class="t">string</span>;       <span class="c">// unique within the graph</span>
+  caption?: <span class="t">string</span>; <span class="c">// text on or under the node (defaults to id)</span>
+  category?: <span class="t">string</span>;<span class="c">// e.g. a Neo4j label; colors nodes when colorBy="category"</span>
+  group?: <span class="t">string</span>;   <span class="c">// community id (e.g. Louvain); hulls, clustering, collapse</span>
+  color?: <span class="t">string</span>;   <span class="c">// CSS color overriding the palette</span>
+  size?: <span class="t">number</span>;    <span class="c">// radius in points overriding nodeSizing</span>
+  pinned?: <span class="t">boolean</span>; <span class="c">// keeps the node fixed during layout</span>
+  x?: <span class="t">number</span>;       <span class="c">// optional starting coordinates</span>
+  y?: <span class="t">number</span>;
+  data?: T;         <span class="c">// host payload, untouched by the view</span>
+}
+
+<span class="k">interface</span> <span class="t">GraphEdge</span>&lt;T = unknown&gt; {
+  id?: <span class="t">string</span>;      <span class="c">// defaults to `${from}-&gt;${to}#${n}`</span>
+  from: <span class="t">string</span>;
+  to: <span class="t">string</span>;
+  caption?: <span class="t">string</span>; <span class="c">// relationship type drawn when edgeLabels is true</span>
+  color?: <span class="t">string</span>;   <span class="c">// overrides edge color</span>
+  width?: <span class="t">number</span>;   <span class="c">// stroke width in points (default 1.5)</span>
+  data?: T;
+}
+
+<span class="k">interface</span> <span class="t">GraphData</span>&lt;N = unknown, E = unknown&gt; {
+  nodes: <span class="t">GraphNode</span>&lt;N&gt;[];
+  edges: <span class="t">GraphEdge</span>&lt;E&gt;[];
+}</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+
+        <h3>Incremental updates &amp; large graphs</h3>
+        <ul class="list">
+          <li><b><code>mergeGraphData(current, incoming)</code></b> unions nodes and edges by id (preserving existing node fields when merging partial stand-ins) so expanding neighborhoods never jumps the layout.</li>
+          <li><b>Chunked async loading:</b> Past 20,000 nodes + edges, <code>GraphView</code> automatically loads data in slices via <code>GraphEngine.setDataAsync</code> so the app stays responsive — scaling up to ~145,000 nodes + links with the Rust backend.</li>
+          <li><b>Color-blind-safe palette:</b> Eight fixed hues are assigned in first-seen order and never recycled. Categories past the eighth share a neutral gray, and removing a category never shifts other colors.</li>
+        </ul>
+        <div class="palette-grid" aria-label="Categorical palette">
+          <div class="swatch" style="background:var(--c1)">1</div>
+          <div class="swatch" style="background:var(--c2)">2</div>
+          <div class="swatch" style="background:var(--c3)">3</div>
+          <div class="swatch" style="background:var(--c4)">4</div>
+          <div class="swatch" style="background:var(--c5)">5</div>
+          <div class="swatch" style="background:var(--c6)">6</div>
+          <div class="swatch" style="background:var(--c7)">7</div>
+          <div class="swatch" style="background:var(--c8)">8</div>
+        </div>
+      </section>
+
+      <!-- GRAPHVIEW PROPS -->
+      <section class="doc-sec" id="graph-view">
+        <h2>GraphView props</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Prop</th><th>Default</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>data</code></td><td><em>required</em></td><td><code>GraphDataInput</code> (<code>{ nodes, edges }</code>). Changes are diffed by id.</td></tr>
+              <tr><td><code>controller</code></td><td>—</td><td>Imperative &amp; reactive handle from <code>createGraphController()</code>.</td></tr>
+              <tr><td><code>layout</code></td><td><code>"force"</code></td><td><code>"force"</code>, <code>"hierarchical"</code>, <code>"circular"</code>, or <code>"grid"</code>. Switching tweens node positions.</td></tr>
+              <tr><td><code>force</code></td><td>see below</td><td>Partial <code>ForceConfig</code> tuning links, charge, gravity, groups, and cooling.</td></tr>
+              <tr><td><code>hierarchical</code></td><td>see below</td><td>Partial <code>HierarchicalConfig</code> (<code>direction</code>, <code>layerGap</code>, <code>nodeGap</code>).</td></tr>
+              <tr><td><code>nodeSizing</code></td><td>degree, 14–30</td><td><code>{ kind: "fixed", radius }</code> or <code>{ kind: "degree", min, max }</code>.</td></tr>
+              <tr><td><code>colorBy</code></td><td><code>"category"</code></td><td><code>"category"</code> or <code>"group"</code>.</td></tr>
+              <tr><td><code>labelMode</code></td><td><code>"auto"</code></td><td><code>"auto"</code> (collision-culled + hub captions), <code>"always"</code>, or <code>"never"</code>.</td></tr>
+              <tr><td><code>arrows</code></td><td><code>true</code></td><td>Draw directional arrowheads on edges.</td></tr>
+              <tr><td><code>edgeLabels</code></td><td><code>false</code></td><td>Draw edge captions along edges.</td></tr>
+              <tr><td><code>groupHulls</code></td><td><code>false</code></td><td>Draw translucent convex hulls around each <code>group</code>.</td></tr>
+              <tr><td><code>stickyDrag</code></td><td><code>false</code></td><td>Keep nodes pinned after the user drags them.</td></tr>
+              <tr><td><code>multiSelect</code></td><td><code>true</code></td><td>Enable Shift/Ctrl/⌘-click, Shift-drag box selection, Shift + arrows, and Ctrl/⌘ + A.</td></tr>
+              <tr><td><code>minZoom</code> / <code>maxZoom</code></td><td><code>0.05</code> / <code>6</code></td><td>Viewport zoom bounds.</td></tr>
+              <tr><td><code>reduceMotion</code></td><td>system</td><td>When <code>true</code>, settles force layout without frame-by-frame animation, reporting progress periodically.</td></tr>
+              <tr><td><code>colors</code></td><td>theme</td><td>Override any of <code>background</code>, <code>text</code>, <code>surface</code>, <code>edge</code>, <code>edgeHighlight</code>, <code>edgeText</code>, <code>selection</code>, <code>palette</code>, <code>other</code>.</td></tr>
+              <tr><td><code>fontFamily</code></td><td><code>"system-ui"</code></td><td>Canvas caption font family.</td></tr>
+              <tr><td><code>tooltips</code></td><td><code>true</code></td><td>Show hover card beside pointer over nodes, edges, groups, or bundles (desktop &amp; web).</td></tr>
+              <tr><td><code>tooltip</code></td><td>—</td><td><code>(target) =&gt; JSX.Element | null</code> custom tooltip renderer; return <code>&lt;GraphTooltip&gt;</code> to match built-in styling.</td></tr>
+              <tr><td><code>onSelectionChange</code></td><td>—</td><td>Fires with <code>Selection</code>: <code>{ kind: "node", node, nodes }</code>, <code>{ kind: "edge", edge }</code>, <code>{ kind: "group", group }</code>, <code>{ kind: "bundle", edges }</code>, or <code>null</code>.</td></tr>
+              <tr><td><code>onNodeActivate</code></td><td>—</td><td>Fires on double-tap, double-click, or <kbd>Enter</kbd> on a node.</td></tr>
+              <tr><td><code>onGroupToggle</code></td><td>—</td><td><code>(group, collapsed) =&gt; void</code> when a community is collapsed or expanded.</td></tr>
+              <tr><td><code>onHover</code></td><td>—</td><td>Fires with <code>HitTarget</code> as the pointer moves (desktop &amp; web).</td></tr>
+              <tr><td><code>onContextMenu</code></td><td>—</td><td><code>(target, { position, pagePosition }) =&gt; void</code> for opening context menus (e.g. <code>Menu.popup</code> from <code>nsh/desktop</code>).</td></tr>
+              <tr><td><code>style</code>, <code>class</code>, <code>testID</code>, <code>accessibilityLabel</code></td><td>—</td><td>Standard NSH container props.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- LAYOUTS & FORCES -->
+      <section class="doc-sec" id="layouts">
+        <h2>Layouts &amp; forces</h2>
+        <p>
+          <code>nsh-graph</code> supports four built-in layouts. Switching <code>layout</code> smoothly animates nodes to their new coordinates.
+        </p>
+        <ul class="list">
+          <li><b><code>"force"</code>:</b> d3-force style simulation with typed-array Barnes–Hut repulsion, collision grid, link springs, center gravity, and optional community clustering.</li>
+          <li><b><code>"hierarchical"</code>:</b> Cycle-safe layered DAG layout supporting four directions (<code>"down"</code>, <code>"up"</code>, <code>"right"</code>, <code>"left"</code>).</li>
+          <li><b><code>"circular"</code>:</b> Places nodes around a ring ordered by group/category so communities stay adjacent.</li>
+          <li><b><code>"grid"</code>:</b> Deterministic rows and columns — instant even for thousands of nodes.</li>
+        </ul>
+
+        <h3>ForceConfig defaults</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td><code>linkDistance</code></td><td><code>90</code></td><td>Target spring length in points.</td></tr>
+              <tr><td><code>charge</code></td><td><code>-320</code></td><td>Many-body force strength (negative repels).</td></tr>
+              <tr><td><code>theta</code></td><td><code>0.9</code></td><td>Barnes–Hut approximation parameter (higher is faster, coarser).</td></tr>
+              <tr><td><code>chargeDistanceMax</code></td><td><code>Infinity</code></td><td>Maximum distance at which repulsion is applied.</td></tr>
+              <tr><td><code>collidePadding</code></td><td><code>10</code></td><td>Extra separation kept between node circles.</td></tr>
+              <tr><td><code>gravity</code></td><td><code>0.04</code></td><td>Pull toward the origin, keeping disconnected islands together.</td></tr>
+              <tr><td><code>groupStrength</code></td><td><code>0.12</code></td><td>Pull toward each node's <code>group</code> centroid (<code>0</code> disables).</td></tr>
+              <tr><td><code>velocityDecay</code></td><td><code>0.4</code></td><td>Friction factor in <code>0..1</code>.</td></tr>
+              <tr><td><code>alphaDecay</code></td><td><code>0.0228</code></td><td>Cooling rate per tick (~300 ticks to settle).</td></tr>
+              <tr><td><code>alphaMin</code></td><td><code>0.001</code></td><td>Simulation stops once <code>alpha &lt; alphaMin</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>HierarchicalConfig defaults</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td><code>direction</code></td><td><code>"down"</code></td><td><code>"down"</code>, <code>"up"</code>, <code>"right"</code>, or <code>"left"</code>.</td></tr>
+              <tr><td><code>layerGap</code></td><td><code>110</code></td><td>Distance between consecutive layers, in points.</td></tr>
+              <tr><td><code>nodeGap</code></td><td><code>70</code></td><td>Distance between sibling nodes in a layer, in points.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- INTERACTION -->
+      <section class="doc-sec" id="interaction">
+        <h2>Interaction &amp; keyboard</h2>
+        <p>
+          Pointer input uses NSH's responder system, so dragging inside a scroll view stays captured by the graph. Desktop and web extras add wheel zoom, trackpad pinch, hover highlights, tooltips, context menus, and full keyboard navigation.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Input</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td>Drag background / two-finger scroll</td><td>Pan viewport</td></tr>
+              <tr><td>Mouse wheel / Ctrl+scroll / pinch</td><td>Zoom around cursor or gesture midpoint</td></tr>
+              <tr><td>Drag node</td><td>Move node (or all selected nodes when dragging one of a multi-selection)</td></tr>
+              <tr><td>Tap / click</td><td>Select node, edge, super node, or edge bundle; tap background to clear</td></tr>
+              <tr><td><kbd>Shift</kbd> / <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + click</td><td>Add or toggle a node in multi-selection</td></tr>
+              <tr><td><kbd>Shift</kbd> + drag background</td><td>Box-select all nodes inside the rectangle</td></tr>
+              <tr><td>Double-tap / <kbd>Enter</kbd></td><td>Activate node (<code>onNodeActivate</code>) or expand collapsed group</td></tr>
+              <tr><td>Right-click</td><td>Fire <code>onContextMenu(target, { position, pagePosition })</code></td></tr>
+              <tr><td><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></td><td>Walk to the nearest neighbor in that direction (<kbd>Shift</kbd> adds to selection)</td></tr>
+              <tr><td><kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd></td><td>Zoom in, zoom out, or fit the graph to view</td></tr>
+              <tr><td><kbd>p</kbd></td><td>Toggle pin on the selected node</td></tr>
+              <tr><td><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>A</kbd></td><td>Select all nodes</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Clear selection</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- CONTROLLER -->
+      <section class="doc-sec" id="controller">
+        <h2>Controller</h2>
+        <p>
+          Create a handle with <code>createGraphController()</code> and pass it to <code>&lt;GraphView controller={graph} /&gt;</code>. Its reactive properties are NSH signals, so reading them in JSX or <code>effect()</code> tracks changes automatically. Calls made while a large graph is still loading asynchronously are queued and run once it is ready.
+        </p>
+        <div class="code-wrap">
+          <pre><code><span class="k">const</span> graph = <span class="t">createGraphController</span>();
+
+<span class="c">// Reactive signals</span>
+graph.<span class="t">selection</span>();  graph.<span class="t">zoom</span>();  graph.<span class="t">legend</span>();  graph.<span class="t">settling</span>();  graph.<span class="t">groups</span>();
+
+<span class="c">// Viewport</span>
+graph.<span class="t">fit</span>();  graph.<span class="t">zoomIn</span>(1.3);  graph.<span class="t">zoomOut</span>(1.3);  graph.<span class="t">setZoom</span>(1.5);  graph.<span class="t">centerOn</span>(id);
+
+<span class="c">// Selection</span>
+graph.<span class="t">select</span>(id, { center: <span class="k">true</span> });  graph.<span class="t">selectEdge</span>(edgeId);  graph.<span class="t">clearSelection</span>();
+graph.<span class="t">selectNodes</span>(ids, <span class="s">"add"</span>);       <span class="c">// "replace" | "add" | "remove" | "toggle"</span>
+graph.<span class="t">selectAll</span>();  graph.<span class="t">selectedIds</span>();  graph.<span class="t">isSelected</span>(id);  graph.<span class="t">fitSelection</span>();
+
+<span class="c">// Layout &amp; pinning</span>
+graph.<span class="t">relayout</span>();  graph.<span class="t">setPinned</span>(id, <span class="k">true</span>);  graph.<span class="t">isPinned</span>(id);  graph.<span class="t">unpinAll</span>();
+
+<span class="c">// Inspection</span>
+graph.<span class="t">node</span>(id);  graph.<span class="t">position</span>(id);  graph.<span class="t">degree</span>(id);  graph.<span class="t">neighbors</span>(id);  graph.<span class="t">edgesOf</span>(id);
+
+<span class="c">// Communities</span>
+graph.<span class="t">collapseGroup</span>(id);  graph.<span class="t">expandGroup</span>(id);  graph.<span class="t">toggleGroup</span>(id);
+graph.<span class="t">collapseAllGroups</span>();  graph.<span class="t">expandAllGroups</span>();
+graph.<span class="t">isCollapsed</span>(id);  graph.<span class="t">group</span>(id);  graph.<span class="t">selectGroup</span>(id);  graph.<span class="t">setGroupLabel</span>(id, <span class="s">"Harbor crew"</span>);
+
+<span class="c">// Export whole graph as PNG Blob</span>
+<span class="k">const</span> png = <span class="k">await</span> graph.<span class="t">toImage</span>({ scale: 2, padding: 40, maxSize: 8192 });</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+        <p class="muted">
+          <code>toImage(options?)</code> waits if a large graph is still loading and automatically scales down graphs larger than <code>maxSize</code> (default <code>8192</code> px per side) instead of failing.
+        </p>
+      </section>
+
+      <!-- COMPONENTS -->
+      <section class="doc-sec" id="components">
+        <h2>GraphLegend &amp; GraphTooltip</h2>
+        <h3>&lt;GraphLegend&gt;</h3>
+        <p>
+          Renders the active categories or groups from <code>controller.legend()</code> with their palette swatches and node counts so color never carries meaning alone.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Prop</th><th>Default</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>controller</code></td><td><em>required</em></td><td>The <code>GraphController</code> to observe.</td></tr>
+              <tr><td><code>maxItems</code></td><td>unlimited</td><td>Collapse entries past this count behind a <code>+N more</code> / <code>Show less</code> toggle (e.g. <code>maxItems={8}</code> matches the 8 palette hues).</td></tr>
+              <tr><td><code>emptyLabel</code></td><td><code>"Other"</code></td><td>Label for nodes without a category or group.</td></tr>
+              <tr><td><code>counts</code></td><td><code>true</code></td><td>Display node counts beside each swatch.</td></tr>
+              <tr><td><code>direction</code></td><td><code>"row"</code></td><td><code>"row"</code> (wrapping) or <code>"column"</code>.</td></tr>
+              <tr><td><code>style</code>, <code>class</code></td><td>—</td><td>Container styling.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>&lt;GraphTooltip&gt;</h3>
+        <p>
+          The hover card rendered by default when <code>tooltips</code> is enabled. Exported along with <code>tooltipInfo(target, engine)</code> so custom <code>tooltip</code> renderers can reuse the same card style with custom copy:
+        </p>
+        <div class="code-wrap">
+          <pre><code>&lt;<span class="t">GraphView</span>
+  data={data()}
+  tooltip={(target) =&gt; {
+    <span class="k">if</span> (target.kind !== <span class="s">"node"</span>) <span class="k">return null</span>;
+    <span class="k">return</span> (
+      &lt;<span class="t">GraphTooltip</span>
+        kicker={target.node.category}
+        title={target.node.caption ?? target.node.id}
+        detail={<span class="s">`${graph.degree(target.node.id)} connections`</span>}
+      /&gt;
+    );
+  }}
+/&gt;</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+      </section>
+
+      <!-- COMMUNITIES -->
+      <section class="doc-sec" id="communities">
+        <h2>Communities</h2>
+        <p>
+          Nodes sharing a <code>group</code> value form a community. Calling <code>graph.collapseGroup(id)</code> replaces the community with a single double-ringed super node displaying its member count inside and its label underneath.
+        </p>
+        <ul class="list">
+          <li><b>Bundled edges:</b> Edges crossing between a collapsed group and another node or group merge into one thick edge per direction, captioned <code>×N</code> even when <code>edgeLabels</code> is off. Internal edges are hidden.</li>
+          <li><b>Positions preserved:</b> A super node spawns at its members' centroid. Dragging it moves the whole community; expanding it (via double-tap, <kbd>Enter</kbd>, or <code>expandGroup</code>) restores every member around the new position.</li>
+          <li><b>Non-destructive inspection:</b> <code>node</code>, <code>degree</code>, <code>neighbors</code>, <code>edgesOf</code>, and <code>legend()</code> continue reflecting the full graph.</li>
+          <li><b>Selection:</b> Selecting a super node emits <code>{ kind: "group", group }</code>; selecting a bundled edge emits <code>{ kind: "bundle", edges }</code>. Already-selected members remain selected while collapsed.</li>
+        </ul>
+      </section>
+
+      <!-- AMAZON NEPTUNE -->
+      <section class="doc-sec" id="neptune">
+        <h2>Amazon Neptune</h2>
+        <p>
+          <code>fromOpenCypher</code> and <code>fromGremlin</code> convert <a href="https://aws.amazon.com/neptune/">Amazon Neptune</a> responses directly into <code>GraphData</code>. <code>createNeptuneClient</code> executes queries over HTTPS and optionally signs requests with AWS Signature Version 4 (<code>signRequest</code>) using WebCrypto.
+        </p>
+        <div class="code-wrap">
+          <pre><code><span class="k">import</span> { signal } <span class="k">from</span> <span class="s">"nsh"</span>;
+<span class="k">import</span> {
+  GraphView,
+  createNeptuneClient,
+  mergeGraphData,
+  <span class="k">type</span> NeptuneGraph,
+} <span class="k">from</span> <span class="s">"nsh-graph"</span>;
+
+<span class="k">const</span> neptune = <span class="t">createNeptuneClient</span>({
+  endpoint: <span class="s">"https://my-db.cluster-abc.us-east-1.neptune.amazonaws.com:8182"</span>,
+  <span class="c">// Optional: only when IAM database authentication is enabled.</span>
+  iam: { region: <span class="s">"us-east-1"</span>, credentials: () =&gt; <span class="t">loadCredentials</span>() },
+});
+
+<span class="k">function</span> <span class="t">Routes</span>() {
+  <span class="k">const</span> data = <span class="t">signal</span>&lt;NeptuneGraph&gt;({ nodes: [], edges: [] });
+  neptune
+    .<span class="t">openCypher</span>(<span class="s">"MATCH p = (a:airport {code: $code})-[:route]-&gt;() RETURN p LIMIT 50"</span>, { code: <span class="s">"SEA"</span> })
+    .<span class="t">then</span>((g) =&gt; data.<span class="t">set</span>(g));
+
+  <span class="k">return</span> (
+    &lt;<span class="t">GraphView</span>
+      data={data()}
+      edgeLabels
+      onNodeActivate={<span class="k">async</span> (node) =&gt; {
+        <span class="k">const</span> more = <span class="k">await</span> neptune.<span class="t">neighbors</span>(node.id);
+        data.<span class="t">update</span>((d) =&gt; <span class="t">mergeGraphData</span>(d, more));
+      }}
+      style={{ flex: 1 }}
+    /&gt;
+  );
+}</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+        <ul class="list">
+          <li><b>Query methods:</b> <code>openCypher(query, parameters?)</code> (uses <code>/openCypher</code>, or <code>/queries</code> with <code>kind: "analytics"</code>), <code>gremlin(query)</code> (untyped GraphSON 3), <code>neighbors(id, limit = 100)</code>, plus raw <code>openCypherJson</code> / <code>gremlinJson</code>.</li>
+          <li><b>Result parsing:</b> <code>fromOpenCypher</code> finds nodes and relationships anywhere in rows, lists, maps, or paths. <code>fromGremlin</code> parses GraphSON 1, 2, and 3 (vertices, edges, paths, and <code>elementMap()</code>) and splits Neptune multi-labels (<code>a::b</code>).</li>
+          <li><b>Mapping options:</b> Defaults to first label as <code>category</code>, first of <code>caption</code>/<code>name</code>/<code>title</code>/<code>code</code> as <code>caption</code>, and relationship type as edge caption. Customize via <code>NeptuneMapping</code> (<code>caption</code>, <code>category</code>, <code>group</code>, <code>edgeCaption</code>, <code>endpoints</code>).</li>
+          <li><b>Errors:</b> Failed requests throw <code>NeptuneError</code> containing HTTP status, Neptune error code, and message.</li>
+        </ul>
+        <div class="callout warn">
+          <p><strong>Security note:</strong> Never embed long-term AWS credentials in a client app. Use short-lived temporary credentials scoped to Neptune queries, or point <code>endpoint</code> at a backend proxy inside your VPC.</p>
+        </div>
+      </section>
+
+      <!-- RUST BACKEND -->
+      <section class="doc-sec" id="rust-backend">
+        <h2>Rust backend</h2>
+        <p>
+          For graphs beyond a few hundred nodes on QuickJS (iOS, Android, desktop), register the bundled Rust module <code>nsh-graph/native</code> once at startup. It moves both the force simulation (<code>ForceLayout</code>) and SVG path batching (<code>GraphPainter</code>) out of JS while producing identical layouts.
+        </p>
+        <div class="code-wrap">
+          <pre><code><span class="k">import</span> * <span class="k">as</span> native <span class="k">from</span> <span class="s">"nsh-graph/native"</span>;
+<span class="k">import</span> { setNativeBackend, <span class="k">type</span> NativeBackend } <span class="k">from</span> <span class="s">"nsh-graph"</span>;
+
+<span class="t">setNativeBackend</span>(native <span class="k">as unknown as</span> NativeBackend);</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+        <p class="muted">
+          Packages installed from crates.io or Git compile optimized. If you link a local checkout with <code>nsh add --path</code>, optimize the crate in your app's <code>.cargo/config.toml</code>:
+        </p>
+        <div class="code-wrap">
+          <pre><code>[profile.dev.package.nsh-graph]
+opt-level = 3</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Graph (nodes / edges)</th><th class="num">Tick (TS → Rust)</th><th class="num">Settles (TS → Rust)</th><th class="num">Draw (TS → Rust)</th></tr></thead>
+            <tbody>
+              <tr><td>Flare imports (220 / 764)</td><td class="num">6.9 → 0.2 ms</td><td class="num">1.9 → 0.06 s</td><td class="num">—</td></tr>
+              <tr><td>Star (301 / 300)</td><td class="num">9.5 → 0.2 ms</td><td class="num">2.7 → 0.09 s</td><td class="num">—</td></tr>
+              <tr><td>Scale-free (1,500 / 2,997)</td><td class="num">42 → 2.1 ms</td><td class="num">11 → 0.52 s</td><td class="num">8.6 → 3.0 ms</td></tr>
+              <tr><td>Scale-free (5,000 / 9,997)</td><td class="num">156 → 8.6 ms</td><td class="num">minutes → 2.4 s</td><td class="num">33 → 11 ms</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- HEADLESS -->
+      <section class="doc-sec" id="headless">
+        <h2>Headless use</h2>
+        <p>
+          The core engine, layout algorithms, renderer, and Neptune parsers are plain TypeScript with zero NSH imports. You can run them in Node, Bun, Web Workers, tests, or any Canvas 2D context:
+        </p>
+        <div class="code-wrap">
+          <pre><code><span class="k">import</span> {
+  GraphEngine,
+  ForceSimulation,
+  hierarchicalLayout,
+  circularLayout,
+  gridLayout,
+  pivotLayout,
+  renderGraph,
+  fromOpenCypher,
+  fromGremlin,
+} <span class="k">from</span> <span class="s">"nsh-graph"</span>;</code></pre>
+          <button class="copy-btn" type="button">Copy</button>
+        </div>
+      </section>
+
+      <!-- PERFORMANCE -->
+      <section class="doc-sec" id="performance">
+        <h2>Performance &amp; architecture</h2>
+        <p>
+          Every native NSH platform executes TSX on QuickJS. <code>nsh-graph</code> is designed around interpreter realities:
+        </p>
+        <ul class="list">
+          <li><b>Zero-allocation ticks:</b> The Barnes–Hut quadtree and collision grid reuse flat typed arrays and traverse precomputed links instead of allocating objects or recursion stacks.</li>
+          <li><b>Batched painting:</b> Nodes and edges are grouped by state and color; arrows, separator rings, and captions drop gracefully when zoomed out, capping placed captions at 300 per frame.</li>
+          <li><b>Responsive gestures:</b> Expensive ticks pause while actively panning or zooming so touch and mouse input stay locked to the display refresh rate.</li>
+          <li><b>Idle-zero loop:</b> The <code>requestAnimationFrame</code> loop stops completely once the layout settles and only wakes on input or data changes.</li>
+        </ul>
+        <p class="muted">
+          See <a href="https://github.com/JetSquirrel/nsh-graph/blob/main/docs/comparison.md">docs/comparison.md</a> for full methodology, quality metrics, and head-to-head benchmarks against d3-force, ForceAtlas2, AntV G6, and WebCola.
+        </p>
+      </section>
+    </article>
+  </div>
+</div>
+
+<footer>
+  <div class="wrap">
+    <span>nsh-graph · Apache License 2.0</span>
+    <span><a href="../">Home</a> · <a href="../demo/">Demo</a> · <a href="../gallery/">Gallery</a> · <a href="https://github.com/JetSquirrel/nsh-graph">GitHub</a></span>
+  </div>
+</footer>
+
+<script>
+  // Copy buttons on code blocks.
+  document.querySelectorAll(".copy-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const text = btn.dataset.copy ?? btn.parentElement.querySelector("code")?.textContent ?? "";
+      try { await navigator.clipboard.writeText(text); btn.textContent = "Copied"; }
+      catch { btn.textContent = "Failed"; }
+      setTimeout(() => (btn.textContent = "Copy"), 1500);
+    });
+  });
+
+  // Highlight active sidebar link while scrolling.
+  const tocLinks = [...document.querySelectorAll("aside.toc a")];
+  const byId = new Map(tocLinks.map((a) => [a.getAttribute("href").slice(1), a]));
+  const setCurrent = (id) => {
+    tocLinks.forEach((a) => a.classList.toggle("current", a === byId.get(id)));
+  };
+  if (tocLinks.length) setCurrent(tocLinks[0].getAttribute("href").slice(1));
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      if (visible.length) setCurrent(visible[0].target.id);
+    },
+    { rootMargin: "-72px 0px -65% 0px", threshold: 0 }
+  );
+  document.querySelectorAll("section.doc-sec[id]").forEach((sec) => observer.observe(sec));
+</script>
+</body>
+</html>
