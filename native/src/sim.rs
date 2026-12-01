@@ -104,6 +104,8 @@ pub struct Simulation {
     collider: Collider,
     /// Indices of nodes whose pin (`fx` / `fy`) was repaired during the last `tick`.
     moved_pins: Vec<usize>,
+    /// Lazy marker per node index so deduplicating `moved_pins` stays O(1).
+    moved_pin_seen: Vec<u8>,
 }
 
 impl Default for Simulation {
@@ -128,6 +130,7 @@ impl Simulation {
             many_body: ManyBody::default(),
             collider: Collider::default(),
             moved_pins: Vec::new(),
+            moved_pin_seen: Vec::new(),
         }
     }
 
@@ -187,15 +190,20 @@ impl Simulation {
         self.alpha >= self.config.alpha_min || self.alpha_target > 0.
     }
 
-    fn record_moved_pin(&mut self, i: usize) {
-        if !self.moved_pins.contains(&i) {
+    fn record_moved_pin(&mut self, i: usize, len: usize) {
+        if self.moved_pin_seen.len() < len {
+            self.moved_pin_seen.resize(len, 0);
+        }
+        if self.moved_pin_seen[i] == 0 {
+            self.moved_pin_seen[i] = 1;
             self.moved_pins.push(i);
         }
     }
 
     /// Repairs non-finite node state before forces run so one bad node cannot poison healthy nodes.
     fn sanitize(&mut self, nodes: &mut Nodes) {
-        for i in 0..nodes.len() {
+        let len = nodes.len();
+        for i in 0..len {
             if !nodes.r[i].is_finite() || nodes.r[i] < 0. {
                 nodes.r[i] = 0.;
             }
@@ -229,7 +237,7 @@ impl Simulation {
                         if fy_pinned {
                             nodes.fy[i] = nodes.y[i];
                         }
-                        self.record_moved_pin(i);
+                        self.record_moved_pin(i, len);
                     }
                 }
             }
@@ -238,6 +246,11 @@ impl Simulation {
 
     /// Advances `iterations` ticks.
     pub fn tick(&mut self, nodes: &mut Nodes, iterations: u32) {
+        for &i in &self.moved_pins {
+            if let Some(slot) = self.moved_pin_seen.get_mut(i) {
+                *slot = 0;
+            }
+        }
         self.moved_pins.clear();
         for _ in 0..iterations {
             self.alpha += (self.alpha_target - self.alpha) * self.config.alpha_decay;
@@ -255,7 +268,8 @@ impl Simulation {
             }
             self.collider.apply(nodes, c.collide_padding, 0.7, &mut self.random);
             let keep = 1. - c.velocity_decay;
-            for i in 0..nodes.len() {
+            let len = nodes.len();
+            for i in 0..len {
                 if !nodes.fx[i].is_nan() {
                     nodes.x[i] = nodes.fx[i];
                     nodes.vx[i] = 0.;
@@ -283,7 +297,7 @@ impl Simulation {
                         if !nodes.fy[i].is_nan() {
                             nodes.fy[i] = nodes.y[i];
                         }
-                        self.record_moved_pin(i);
+                        self.record_moved_pin(i, len);
                     }
                 }
             }

@@ -12,6 +12,8 @@ import {
   colorScheme,
   computed,
   effect,
+  lifecycle,
+  platform,
   reduceMotion,
   signal,
   token,
@@ -21,9 +23,14 @@ import {
   type ContextMenuEvent,
   type GestureResponderEvent,
   type KeyEvent,
+  type Modifiers,
   type MouseEvent,
   type PinchEvent,
   type Point,
+  type PointerType,
+  type StyleProp,
+  type TouchPoint,
+  type ViewRef,
   type ViewStyle,
   type WheelEvent,
 } from "nsh";
@@ -120,7 +127,7 @@ export interface GraphViewProps<N = unknown, E = unknown> {
   /** A context menu was asked for over a node, an edge or the background. Open one with `Menu.popup(items, e.pagePosition)`. */
   onContextMenu?: (target: HitTarget<N, E>, e: { position: Point; pagePosition: Point }) => void;
 
-  style?: ViewStyle;
+  style?: StyleProp<ViewStyle>;
   class?: string;
   testID?: string;
   /** What screen readers call the graph; its size and selection are added. Default "Graph". */
@@ -128,14 +135,18 @@ export interface GraphViewProps<N = unknown, E = unknown> {
 }
 
 const KEYS = [
-  "up", "down", "left", "right", "enter", "escape", "plus", "minus", "shift+plus", "0", "p",
+  "up", "down", "left", "right", "enter", "escape",
+  "plus", "minus", "shift+plus", "shift+minus", "0", "p", "shift+p",
   "shift+up", "shift+down", "shift+left", "shift+right", "mod+a",
 ] as const;
 const TAP_SLOP = 5;
 /** Lets the renderer draw the Rust painter's batches (SVG path data). */
 const PATHS = { path: (d: string) => new Path2D(d) };
 const HIT_SLOP_TOUCH = 8;
+const HIT_SLOP_FINE = 2;
 const DOUBLE_TAP_MS = 350;
+const DOUBLE_TAP_DIST_TOUCH = 24;
+const DOUBLE_TAP_DIST_FINE = 14;
 /**
  * Past this many nodes + edges, data loads a slice at a time (`GraphEngine.setDataAsync`): one call would
  * take over ~300 ms on QuickJS (a first load places the nodes by pivot MDS too), and on big graphs more than
@@ -145,11 +156,32 @@ const CHUNKED_LOAD = 8_000;
 /** The tooltip's distance from the pointer, in points. */
 const TIP_OFFSET = 14;
 
+/** Hit-test slop matches pointer precision: generous on fingers, crisp (matching hover) on mouse and pen. */
+const slopFor = (pointerType?: PointerType | null): number =>
+  pointerType === "touch" ? HIT_SLOP_TOUCH : HIT_SLOP_FINE;
+
+const doubleTapDistFor = (pointerType?: PointerType | null): number =>
+  pointerType === "touch" ? DOUBLE_TAP_DIST_TOUCH : DOUBLE_TAP_DIST_FINE;
+
+/**
+ * Platform shortcut modifier (`⌘` on Apple platforms where Control-click is secondary click, `Ctrl` or `⌘`
+ * in browsers, `Ctrl` on Windows/Linux).
+ */
+const isMod = (m?: Modifiers | null): boolean => {
+  if (!m) return false;
+  if (platform.os === "macos" || platform.os === "ios") return m.platform;
+  if (platform.os === "web") return m.platform || m.control;
+  return m.control;
+};
+
 /** Where the tooltip sits in the view: beside the pointer, on the side with room. */
-type TipPlace = { left?: number; right?: number; top?: number; bottom?: number };
+type TipPlace = { left?: number; right?: number; top?: number; bottom?: number; maxWidth: number };
 
 type Gesture = {
   mode: "pending-pan" | "pending-drag" | "pending-box" | "pan" | "drag" | "box" | "pinch";
+  pointerType: PointerType;
+  touchId: number;
+  pinchIds: [number, number];
   /** Shift, Ctrl or ⌘ was held when the press began: a tap adds or removes, a drag on the background draws a box. */
   extend: boolean;
   /** Converts page coordinates to the canvas's: local = page - origin. */
@@ -170,9 +202,11 @@ type Gesture = {
 
 export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>) {
   const engine = new GraphEngine();
+  let canvasRef: ViewRef | null = null;
   let raf: number | undefined;
   let gesture: Gesture | null = null;
   let lastTap: { time: number; x: number; y: number; node: string | null } | null = null;
+  let lastTouchEnd = 0;
   let lastZoom = NaN;
   let lastSettling = false;
 
@@ -211,7 +245,9 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   // False once the view unmounts: nothing may wake the frame loop after that (a load finishing, say).
   let alive = true;
   const wake = () => {
-    if (alive && raf === undefined) raf = requestAnimationFrame(loop);
+    if (alive && raf === undefined && untracked(lifecycle) !== "background") {
+      raf = requestAnimationFrame(loop);
+    }
   };
 
   const report = () => {
@@ -330,42 +366,81 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     c._report({ legend: engine.legend(t.palette, t.other), groups: engine.groups() });
   });
 
+  // Pause the simulation loop and release active gestures while the app is backgrounded or minimized.
+  let wasBackground = false;
+  effect(() => {
+    const state = lifecycle();
+    if (state === "background") {
+      wasBackground = true;
+      if (raf !== undefined) {
+        cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      if (gesture) {
+        if (gesture.mode === "drag") engine.dragEnd();
+        if (gesture.mode === "box") engine.marqueeEnd();
+        gesture = null;
+      }
+      untracked(() => tipPlace.set(null));
+    } else if (wasBackground) {
+      wasBackground = false;
+      untracked(() => {
+        if (engine.animating || engine.dirty) wake();
+      });
+    }
+  });
+
   cleanup(() => {
     alive = false;
-    engine.cancelLoad();
     if (raf !== undefined) cancelAnimationFrame(raf);
     raf = undefined;
     engine.onEvent = null;
+    engine.dispose();
   });
 
   // ---- Pointer and touch
-
-  const hitSlop = HIT_SLOP_TOUCH;
 
   const local = (g: Gesture, t: { pageX: number; pageY: number }): Point => ({
     x: t.pageX - g.origin.x,
     y: t.pageY - g.origin.y,
   });
 
-  const startPinch = (g: Gesture, e: GestureResponderEvent) => {
+  const findTouch = (touches: TouchPoint[], id: number): TouchPoint | undefined => {
+    for (let i = 0; i < touches.length; i++) {
+      if (touches[i].identifier === id) return touches[i];
+    }
+    return undefined;
+  };
+
+  const startPinch = (g: Gesture, a: TouchPoint, b: TouchPoint) => {
     if (g.mode === "drag") engine.dragEnd();
-    const [a, b] = e.touches;
+    if (g.mode === "box") engine.marqueeEnd();
     const pa = local(g, a);
     const pb = local(g, b);
     g.mode = "pinch";
     g.moved = true;
+    g.pinchIds = [a.identifier, b.identifier];
     g.pinchDistance = Math.max(1, Math.hypot(pb.x - pa.x, pb.y - pa.y));
     g.pinchCenter = { x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2 };
   };
 
   const onGrant = (e: GestureResponderEvent) => {
+    const pt: PointerType = e.pointerType ?? "touch";
+    if (pt === "touch") {
+      if (engine.hoverAt(null)) invalidate();
+    } else {
+      canvasRef?.focus();
+    }
     const origin = { x: e.pageX - e.locationX, y: e.pageY - e.locationY };
     const p = { x: e.locationX, y: e.locationY };
-    const hit = engine.hitIndex(p.x, p.y, hitSlop);
+    const hit = engine.hitIndex(p.x, p.y, slopFor(pt));
     const m = e.modifiers;
-    const extend = multi() && !!m && (m.shift || m.control || m.platform);
+    const extend = multi() && !!m && !m.altGraph && (m.shift || isMod(m));
     gesture = {
       mode: hit?.kind === "node" ? "pending-drag" : extend && m.shift ? "pending-box" : "pending-pan",
+      pointerType: pt,
+      touchId: e.identifier ?? 0,
+      pinchIds: [0, 0],
       extend,
       origin,
       start: p,
@@ -377,7 +452,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       pinchDistance: 0,
       pinchCenter: p,
     };
-    if (e.touches.length >= 2) startPinch(gesture, e);
+    if (e.touches.length >= 2) startPinch(gesture, e.touches[0], e.touches[1]);
     tipPlace.set(null); // a press hides the tooltip until the pointer moves again
     return true; // keep scroll views around from taking the drag
   };
@@ -386,9 +461,15 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     const g = gesture;
     if (!g) return;
     if (e.touches.length >= 2) {
-      if (g.mode !== "pinch") startPinch(g, e);
-      const pa = local(g, e.touches[0]);
-      const pb = local(g, e.touches[1]);
+      const a = g.mode === "pinch" ? findTouch(e.touches, g.pinchIds[0]) : undefined;
+      const b = g.mode === "pinch" ? findTouch(e.touches, g.pinchIds[1]) : undefined;
+      if (!a || !b || a.identifier === b.identifier) {
+        startPinch(g, e.touches[0], e.touches[1]);
+        invalidate();
+        return;
+      }
+      const pa = local(g, a);
+      const pb = local(g, b);
       const distance = Math.max(1, Math.hypot(pb.x - pa.x, pb.y - pa.y));
       const center = { x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2 };
       engine.holdLayout();
@@ -399,7 +480,20 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       invalidate();
       return;
     }
-    const p = local(g, e);
+    const activeTouch = e.touches.length === 1 ? e.touches[0] : e;
+    const p = local(g, activeTouch);
+    if (g.mode === "pinch") {
+      // One finger left of a pinch: re-anchor to this finger before panning on later moves.
+      g.mode = "pan";
+      g.touchId = activeTouch.identifier ?? g.touchId;
+      g.last = p;
+      return;
+    }
+    if (activeTouch.identifier !== undefined && activeTouch.identifier !== g.touchId) {
+      g.touchId = activeTouch.identifier;
+      g.last = p;
+      return;
+    }
     if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) > TAP_SLOP) {
       g.moved = true;
       if (g.mode === "pending-drag") {
@@ -430,9 +524,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       engine.holdLayout();
       engine.panBy(p.x - g.last.x, p.y - g.last.y);
       invalidate();
-    } else if (g.mode === "pinch") {
-      // One finger left of a pinch: carry on panning from here.
-      g.mode = "pan";
     }
     g.last = p;
   };
@@ -441,6 +532,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     const g = gesture;
     gesture = null;
     if (!g) return;
+    if (g.pointerType === "touch") lastTouchEnd = Date.now();
     if (g.mode === "drag") {
       engine.dragEnd();
       invalidate();
@@ -452,11 +544,12 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       return;
     }
     if (g.moved || Date.now() - g.startTime > 600) return;
-    if (g.extend) extendTap(local(g, e));
-    else tap(local(g, e));
+    if (g.extend) extendTap(local(g, e), g.pointerType);
+    else tap(local(g, e), g.pointerType);
   };
 
   const onTerminate = () => {
+    if (gesture?.pointerType === "touch") lastTouchEnd = Date.now();
     if (gesture?.mode === "drag") engine.dragEnd();
     if (gesture?.mode === "box") engine.marqueeEnd();
     gesture = null;
@@ -464,23 +557,20 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   /** A tap with Shift, Ctrl or ⌘ held: a node joins the selection or leaves it; the background keeps it. */
-  const extendTap = (p: Point) => {
+  const extendTap = (p: Point, pt: PointerType) => {
     lastTap = null;
-    const hit = engine.hitIndex(p.x, p.y, hitSlop);
-    if (hit?.kind === "node" && engine.nodes[hit.index].superOf === null) engine.selectNodes([engine.nodes[hit.index].id], "toggle");
-    else if (hit?.kind === "node") engine.selectDrawn(hit.index);
-    else if (hit) engine.setSelected({ kind: "edge", id: engine.edges[hit.index].id });
+    engine.extendSelectAt(p.x, p.y, slopFor(pt));
     invalidate();
   };
 
-  const tap = (p: Point) => {
-    const target = engine.selectAt(p.x, p.y, hitSlop);
+  const tap = (p: Point, pt: PointerType) => {
+    const target = engine.selectAt(p.x, p.y, slopFor(pt));
     const id = target.kind === "node" ? target.node.id : target.kind === "group" ? engine.superId(target.group.id) : null;
     const time = Date.now();
     const double =
       lastTap !== null &&
       time - lastTap.time < DOUBLE_TAP_MS &&
-      Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 16 &&
+      Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < doubleTapDistFor(pt) &&
       lastTap.node === id;
     lastTap = double ? null : { time, x: p.x, y: p.y, node: id };
     if (double && target.kind === "node") props.onNodeActivate?.(target.node as GraphNode<N>);
@@ -492,10 +582,15 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     const m = e.modifiers;
     engine.holdLayout();
     if (e.deltaMode === "lines") {
-      const lines = Math.max(-3, Math.min(3, e.delta.y));
-      engine.zoomAt(Math.exp(-lines * 0.08), e.position.x, e.position.y);
+      if (e.delta.y !== 0) {
+        const lines = Math.max(-3, Math.min(3, e.delta.y));
+        engine.zoomAt(Math.exp(-lines * 0.08), e.position.x, e.position.y);
+      } else if (e.delta.x !== 0) {
+        const lines = Math.max(-3, Math.min(3, e.delta.x));
+        engine.panBy(-lines * 24, 0);
+      }
     } else if (m.control || m.platform) {
-      // A touchpad pinch on Windows and most browsers, or Ctrl + scroll.
+      // A touchpad pinch on Windows and most browsers, or Ctrl/⌘ + scroll.
       engine.zoomAt(Math.exp(-e.delta.y * 0.01), e.position.x, e.position.y);
     } else {
       engine.panBy(-e.delta.x, -e.delta.y);
@@ -506,8 +601,9 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onPinch = (e: PinchEvent) => {
+    if (e.delta === 0) return;
     engine.holdLayout();
-    engine.zoomAt(1 + e.delta, e.position.x, e.position.y);
+    engine.zoomAt(Math.max(0.1, 1 + e.delta), e.position.x, e.position.y);
     if (!gesture) hoverAt(e.position);
     invalidate();
   };
@@ -518,18 +614,35 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
    */
   const hoverAt = (p: Point): boolean => {
     const changed = engine.hoverAt(p.x, p.y);
+    if (engine.hovered === null) {
+      tipPlace.set(null);
+      return changed;
+    }
     const w = engine.width;
     const h = engine.height;
-    // On the side with more room, so the tooltip is not cut off at the right and bottom edges.
+    const margin = 8;
+    const spaceRight = w - p.x - TIP_OFFSET - margin;
+    const spaceLeft = p.x - TIP_OFFSET - margin;
+    const placeLeft = spaceRight < 220 && spaceLeft > spaceRight;
+    const roomX = Math.max(120, placeLeft ? spaceLeft : spaceRight);
+    // On the side with more room, constrained to fit narrow mobile/split viewports.
     tipPlace.set({
-      ...(p.x > w * 0.6 ? { right: w - p.x + TIP_OFFSET } : { left: p.x + TIP_OFFSET }),
-      ...(p.y > h * 0.7 ? { bottom: h - p.y + TIP_OFFSET } : { top: p.y + TIP_OFFSET }),
+      ...(placeLeft ? { right: Math.max(margin, w - p.x + TIP_OFFSET) } : { left: Math.max(margin, p.x + TIP_OFFSET) }),
+      ...(p.y > h * 0.7 && p.y > 100 ? { bottom: Math.max(margin, h - p.y + TIP_OFFSET) } : { top: Math.max(margin, p.y + TIP_OFFSET) }),
+      maxWidth: Math.min(280, roomX),
     });
     return changed;
   };
 
   const onMouseMove = (e: MouseEvent) => {
-    if (gesture || e.pressedButton !== null) return;
+    if (e.pointerType === "touch") return;
+    if (platform.os === "web" && Date.now() - lastTouchEnd < 350) return;
+    if (gesture) {
+      // Recover if a mouse/pen button was released outside the window (no onResponderRelease reported).
+      if (gesture.pointerType !== "touch" && e.pressedButton === null) onTerminate();
+      else return;
+    }
+    if (e.pressedButton !== null) return;
     if (hoverAt(e.position)) invalidate();
   };
 
@@ -539,18 +652,51 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onContextMenu = (e: ContextMenuEvent) => {
-    tipPlace.set(null); // the menu takes over
-    const target = engine.hitTest(e.position.x, e.position.y, 2);
-    // A menu over one of several selected nodes acts on them all, so keep them selected.
-    if (target.kind === "node" && engine.isSelected(target.node.id)) {
-      if (engine.selected?.id !== target.node.id) engine.selectNodes([target.node.id], "add");
-    } else if (target.kind === "node") engine.setSelected({ kind: "node", id: target.node.id });
-    else if (target.kind === "group") engine.setSelected({ kind: "group", id: target.group.id });
-    else if (target.kind === "edge") engine.setSelected({ kind: "edge", id: target.edge.id });
-    else if (target.kind === "bundle") {
-      const hit = engine.hitIndex(e.position.x, e.position.y, 2);
-      if (hit?.kind === "edge") engine.setSelected({ kind: "edge", id: engine.edges[hit.index].id });
+    if (gesture) {
+      if (gesture.mode === "drag") engine.dragEnd();
+      if (gesture.mode === "box") engine.marqueeEnd();
+      gesture = null;
     }
+    tipPlace.set(null); // the menu takes over
+    if (e.pointerType === null) {
+      // Keyboard (Shift+F10, Menu key) or assistive technology: e.position is the view's bottom-start corner,
+      // not a pointer location. Target the current selection (if any) and anchor at its screen position.
+      const sel = engine.selection();
+      const target: HitTarget = sel
+        ? sel.kind === "node"
+          ? { kind: "node", node: sel.node }
+          : sel
+        : { kind: "background" };
+      let pos = e.position;
+      if (sel) {
+        let gp: Point | undefined;
+        if (sel.kind === "node") gp = engine.position(sel.node.id);
+        else if (sel.kind === "group") gp = engine.position(engine.superId(sel.group.id));
+        else {
+          const edge = sel.kind === "edge" ? sel.edge : sel.edges[0];
+          const a = edge ? engine.position(edge.from) : undefined;
+          const b = edge ? engine.position(edge.to) : undefined;
+          if (a && b) gp = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        }
+        if (gp) {
+          const sp = engine.graphToScreen(gp.x, gp.y);
+          pos = {
+            x: Math.max(0, Math.min(engine.width, sp.x)),
+            y: Math.max(0, Math.min(engine.height, sp.y)),
+          };
+        }
+      } else if (engine.width > 0 && engine.height > 0) {
+        pos = { x: engine.width / 2, y: engine.height / 2 };
+      }
+      const pagePos = {
+        x: e.pagePosition.x + (pos.x - e.position.x),
+        y: e.pagePosition.y + (pos.y - e.position.y),
+      };
+      invalidate();
+      props.onContextMenu?.(target as HitTarget<N, E>, { position: pos, pagePosition: pagePos });
+      return;
+    }
+    const target = engine.selectForContextMenu(e.position.x, e.position.y, slopFor(e.pointerType));
     invalidate();
     props.onContextMenu?.(target as HitTarget<N, E>, { position: e.position, pagePosition: e.pagePosition });
   };
@@ -575,11 +721,15 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onKeyDown = (e: KeyEvent) => {
-    const shift = !!e.modifiers?.shift;
-    if ((e.key === "a" || e.key === "A") && (e.modifiers?.platform || e.modifiers?.control)) {
+    const m = e.modifiers;
+    const shift = !!m?.shift;
+    const alt = !!(m?.alt || m?.altGraph);
+    if (!alt && isMod(m) && (e.key === "a" || e.key === "A" || e.code === "KeyA")) {
       if (multi()) engine.selectNodes(engine.nodeIds());
       return invalidate();
     }
+    // Leave Ctrl/⌘/Alt/AltGr chords (e.g. Print, browser zoom, back/forward, AltGr characters) to the host.
+    if (m?.control || m?.platform || alt) return;
     switch (e.key) {
       case "ArrowLeft": return selectNode(engine.nearestInDirection(-1, 0), shift);
       case "ArrowRight": return selectNode(engine.nearestInDirection(1, 0), shift);
@@ -602,24 +752,24 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
         engine.zoomBy(1.3);
         return invalidate();
       case "-":
+      case "_":
         engine.zoomBy(1 / 1.3);
         return invalidate();
       case "0":
         engine.fit(true);
         return invalidate();
-      case "p":
-      case "P": {
-        // Every selected node follows the primary one: pinned if it was not, else released.
-        const sel = engine.selection();
-        if (sel?.kind === "node") {
-          const pin = !engine.isPinned(sel.node.id);
-          for (const n of sel.nodes) engine.setPinned(n.id, pin);
-        } else if (sel?.kind === "group") {
-          const id = engine.superId(sel.group.id);
-          engine.setPinned(id, !engine.isPinned(id));
-        }
-        return invalidate();
+    }
+    if (e.key === "p" || e.key === "P" || e.code === "KeyP") {
+      // Every selected node follows the primary one: pinned if it was not, else released.
+      const sel = engine.selection();
+      if (sel?.kind === "node") {
+        const pin = !engine.isPinned(sel.node.id);
+        for (const n of sel.nodes) engine.setPinned(n.id, pin);
+      } else if (sel?.kind === "group") {
+        const id = engine.superId(sel.group.id);
+        engine.setPinned(id, !engine.isPinned(id));
       }
+      invalidate();
     }
   };
 
@@ -649,7 +799,11 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   // ---- Tooltip
 
   /** What the tooltip shows: the hovered target while the pointer is still over the graph and not pressing. */
-  const tip = () => ((props.tooltips ?? true) && tipPlace() !== null ? tipTarget() : null);
+  const tip = () => {
+    if (!(props.tooltips ?? true)) return null;
+    const target = tipTarget();
+    return target !== null && tipPlace() !== null ? target : null;
+  };
   const tipContent = (target: TooltipTarget) => {
     if (props.tooltip) return props.tooltip(target as TooltipTarget<N, E>);
     const t = theme();
@@ -657,26 +811,32 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   return (
-    <View style={{ flex: 1, ...props.style }} class={props.class}>
-      {canvas()}
-      <If when={tip()}>
-        {(target) => (
-          <View
-            style={{ position: "absolute", pointerEvents: "none", ...tipPlace() }}
-            accessibilityElementsHidden
-            importantForAccessibility="no-hide-descendants"
-          >
-            {tipContent(target())}
-          </View>
-        )}
-      </If>
+    <View style={[{ flex: 1 }, props.style]} class={props.class}>
+      <View style={{ flex: 1, position: "relative", overflow: "hidden" }}>
+        {canvas()}
+        <If when={tip()}>
+          {(target) => (
+            <View
+              style={{ position: "absolute", pointerEvents: "none", ...tipPlace() }}
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+            >
+              {tipContent(target())}
+            </View>
+          )}
+        </If>
+      </View>
     </View>
   );
 
   function canvas() {
     return (
       <Canvas
+        ref={(el) => {
+          canvasRef = el;
+        }}
         style={{ flex: 1 }}
+        focusVisibleStyle={{ outlineWidth: 2, outlineColor: token("ring"), outlineOffset: -2 }}
         testID={props.testID}
         role="image"
         accessibilityLabel={label()}
@@ -699,19 +859,31 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
         draw={(cx, size) => {
           frame();
           const t = theme();
+          engine.setSize(size.width, size.height);
           if (engine.loading && engine.nodes.length === 0) {
+            if (t.background) {
+              cx.fillStyle = t.background;
+              cx.fillRect(0, 0, size.width, size.height);
+            }
             cx.fillStyle = t.text;
             cx.font = `13px ${t.fontFamily}`;
             cx.textAlign = "center";
+            cx.textBaseline = "middle";
             cx.fillText("Loading…", size.width / 2, size.height / 2);
+            engine.dirty = false;
             return;
           }
-          engine.setSize(size.width, size.height);
           const drawStart = performance.now();
           renderGraph(cx, engine, t, size.width, size.height, PATHS);
           engine.lastDrawMs = performance.now() - drawStart;
-          // The first draw may have fitted the view: let the loop pick up from here.
-          untracked(wake);
+          engine.dirty = false;
+          // The first draw (or a resize) may have fitted the view or started an animation: keep the loop in step.
+          if (engine.animating || engine.k !== lastZoom || engine.animating !== lastSettling) {
+            untracked(() => {
+              report();
+              if (engine.animating) wake();
+            });
+          }
         }}
       />
     );

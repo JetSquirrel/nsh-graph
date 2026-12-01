@@ -3,7 +3,7 @@
  * pin, relayout, inspect and export. Its reactive members (`selection`, `zoom`, `legend`, `settling`)
  * are signals, so JSX that reads them follows the graph.
  */
-import { signal, OffscreenCanvas, Path2D, type Accessor } from "nsh";
+import { signal, OffscreenCanvas, Path2D, platform, type Accessor } from "nsh";
 import type { GraphEngine } from "./engine";
 import { renderGraph, type RenderTheme } from "./render";
 import type { GraphBounds, GraphGroup, GraphNode, ResolvedEdge, Selection } from "./types";
@@ -26,9 +26,14 @@ export interface ToImageOptions {
   type?: string;
   /**
    * The longest side the image may have, in pixels (after `scale`). A graph too big for it is drawn smaller,
-   * rather than asking for a canvas the device cannot hold. Default 8192.
+   * rather than asking for a canvas the device cannot hold. Default 8192 (clamped to NSH's 16384 limit).
    */
   maxSize?: number;
+  /**
+   * Maximum total pixel area (`width * scale * height * scale`). Defaults to 16 MiB pixels on mobile web
+   * (WebKit's canvas backing-store cap) and 64 MiB pixels elsewhere (NSH's `OffscreenCanvas` quota).
+   */
+  maxPixels?: number;
 }
 
 export class GraphController {
@@ -95,6 +100,7 @@ export class GraphController {
     // While a large graph loads (GraphEngine.setDataAsync), the call waits until it is shown.
     const engine = this.engine;
     engine.whenLoaded(() => {
+      if (this.engine !== engine) return;
       fn(engine);
       this.wake();
     });
@@ -236,7 +242,11 @@ export class GraphController {
   setGroupLabel(id: string, label: string | null) {
     this.run((e) => {
       e.setGroupLabel(id, label);
-      this._report({ groups: e.groups() });
+      const t = this.theme();
+      this._report({
+        groups: e.groups(),
+        ...(t ? { legend: e.legend(t.palette, t.other) } : {}),
+      });
     });
   }
 
@@ -291,15 +301,18 @@ export class GraphController {
   async toImage(options: ToImageOptions = {}): Promise<Blob> {
     const first = this.engine;
     if (!first) throw new Error("GraphController.toImage: no GraphView is attached");
-    // A large graph still loading: draw it once it is shown, not the one it replaces.
-    await new Promise<void>((resolve) => first.whenLoaded(resolve));
+    // A large graph still loading: draw it once it is shown, not the one it replaces; reject if unmounted meanwhile.
+    await new Promise<void>((resolve, reject) =>
+      first.whenLoaded(resolve, () => reject(new Error("GraphController.toImage: no GraphView is attached"))),
+    );
     const engine = this.engine;
     const theme = this.theme();
     if (!engine || !theme) throw new Error("GraphController.toImage: no GraphView is attached");
-    const scale = options.scale ?? 2;
+    const scale = resolveScale(options.scale);
     const { k, tx, ty, width, height } = imageFrame(engine.graphBounds(), options);
     const canvas = new OffscreenCanvas(width, height);
     const cx = canvas.getContext("2d");
+    if (!cx) throw new Error("GraphController.toImage: 2D canvas context unavailable");
     // Draw with a viewport over the whole graph, then put the view's own back. This all happens in one call,
     // so no frame sees the borrowed viewport.
     const saved = { k: engine.k, tx: engine.tx, ty: engine.ty, w: engine.width, h: engine.height, hovered: engine.hovered };
@@ -325,28 +338,73 @@ export class GraphController {
 
 }
 
+const NSH_MAX_SIDE_PX = 16_384;
+const NSH_MAX_PIXELS = 64 * 1024 * 1024;
+const MOBILE_WEB_MAX_PIXELS = 16 * 1024 * 1024;
+
+function resolveScale(scale: number | undefined): number {
+  return scale !== undefined && Number.isFinite(scale) && scale > 0 ? scale : 2;
+}
+
+function defaultMaxPixels(): number {
+  return platform.os === "web" && !platform.desktop ? MOBILE_WEB_MAX_PIXELS : NSH_MAX_PIXELS;
+}
+
 /**
  * Where `toImage` draws a graph with these node bounds (null: no nodes): the zoom, the offset and the canvas
  * size in points. Zoom 1, with room for captions under the nodes and `padding` around, unless the image would
- * pass `maxSize` pixels on a side at `scale`: then the graph is drawn as large as fits.
+ * pass `maxSize` pixels on a side or `maxPixels` total area at `scale`: then the graph is drawn as large as fits.
  */
 export function imageFrame(bounds: GraphBounds | null, options: ToImageOptions = {}) {
-  const padding = Math.max(0, options.padding ?? 40);
-  const scale = Math.max(options.scale ?? 2, 1e-6);
-  const maxSize = options.maxSize ?? 8192;
+  const rawPadding = options.padding !== undefined && Number.isFinite(options.padding) ? Math.max(0, options.padding) : 40;
+  const scale = resolveScale(options.scale);
+  const rawMaxSide = options.maxSize !== undefined && Number.isFinite(options.maxSize) && options.maxSize > 0 ? options.maxSize : 8192;
+  const maxSidePx = Math.min(rawMaxSide, NSH_MAX_SIDE_PX);
+  const rawMaxPixels =
+    options.maxPixels !== undefined && Number.isFinite(options.maxPixels) && options.maxPixels > 0
+      ? options.maxPixels
+      : defaultMaxPixels();
+  const maxPixels = Math.min(rawMaxPixels, NSH_MAX_PIXELS);
+
+  const maxPointsSide = Math.max(1, Math.floor(maxSidePx / scale));
+  const maxPointsArea = Math.max(1, Math.floor(maxPixels / (scale * scale)));
+  const maxPadBySide = Math.max(0, Math.floor((maxPointsSide - 1) / 2));
+  const maxPadByArea = Math.max(0, Math.floor((Math.floor(Math.sqrt(maxPointsArea)) - 1) / 2));
+  const padding = Math.min(rawPadding, maxPadBySide, maxPadByArea);
+
   const b = bounds ?? { x0: 0, y0: 0, x1: 0, y1: 0 };
   const x0 = b.x0;
   const y0 = b.y0 - 4;
-  const gw = b.x1 - x0;
-  const gh = b.y1 + 20 - y0;
-  const room = Math.max(1, maxSize / scale - padding * 2);
-  const k = Math.min(1, room / Math.max(gw, 1e-6), room / Math.max(gh, 1e-6));
+  const gw = Math.max(0, b.x1 - x0);
+  const gh = Math.max(0, b.y1 + 20 - y0);
+  const room = Math.max(1, maxPointsSide - padding * 2);
+  let k = Math.min(1, room / Math.max(gw, 1e-6), room / Math.max(gh, 1e-6));
+
+  // Ensure total pixel area stays within `maxPixels` (NSH's 64 MP quota / mobile WebKit's 16 MP cap).
+  if ((gw * k + padding * 2) * (gh * k + padding * 2) > maxPointsArea) {
+    const A = gw * gh;
+    const B = 2 * padding * (gw + gh);
+    const C = 4 * padding * padding - maxPointsArea;
+    if (A > 0) {
+      const disc = Math.max(0, B * B - 4 * A * C);
+      k = Math.min(k, Math.max(0, (-B + Math.sqrt(disc)) / (2 * A)));
+    } else if (B > 0) {
+      k = Math.min(k, Math.max(0, -C / B));
+    }
+  }
+
+  let width = Math.max(1, Math.min(maxPointsSide, Math.ceil(gw * k + padding * 2 - 1e-9)));
+  let height = Math.max(1, Math.min(maxPointsSide, Math.ceil(gh * k + padding * 2 - 1e-9)));
+  while (width * height > maxPointsArea && (width > 1 || height > 1)) {
+    if (width >= height && width > 1) width--;
+    else if (height > 1) height--;
+  }
   return {
     k,
     tx: padding - x0 * k,
     ty: padding - y0 * k,
-    width: Math.max(1, Math.ceil(gw * k + padding * 2)),
-    height: Math.max(1, Math.ceil(gh * k + padding * 2)),
+    width,
+    height,
   };
 }
 

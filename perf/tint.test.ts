@@ -79,3 +79,22 @@ test("tinted edges: one batched trace draws what a trace per color drew", () => 
   expect([...batched.out.keys()].sort()).toEqual([...perColor.out.keys()].sort());
   for (const [color, paths] of batched.out) expect(paths.join("|")).toBe(perColor.out.get(color)!.join("|"));
 });
+
+test("engine.dispose frees native ForceLayout and GraphPainter and remains safe for TS fallback", () => {
+  setNativeBackend(native as unknown as NativeBackend);
+  const e = new GraphEngine({ layout: "force", reduceMotion: false });
+  setNativeBackend(null);
+  e.setSize(800, 600);
+  e.setData(scaleFree(50, 2));
+  expect(e.painter).not.toBeNull();
+  e.sim.tick(2);
+  e.dispose();
+  expect(e.painter).toBeNull();
+  // Calling dispose() again is a safe no-op, and TS simulation fallback still ticks cleanly without throwing.
+  e.dispose();
+  e.sim.reheat(0.5);
+  e.sim.tick(2);
+  for (const n of e.nodes) {
+    expect(Number.isFinite(n.x) && Number.isFinite(n.y)).toBe(true);
+  }
+});

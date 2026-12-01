@@ -236,17 +236,15 @@ function Routes() {
 
 ### Without the view
 
-`GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout`, `pivotLayout` (a starting
-layout from graph distances), `renderGraph`, `fromOpenCypher` and `fromGremlin` are plain TypeScript with no NSH
-imports. Use them to lay out graphs headless, to draw into any Canvas 2D context, or to read Neptune results
-anywhere.
+Import from `"nsh-graph/core"` (`src/core.ts`) when running outside NSH (Node, Bun, Deno, Web Workers, or a standalone browser `<canvas>`): `GraphEngine`, `ForceSimulation`, `hierarchicalLayout`, `circularLayout`, `gridLayout`, `pivotLayout` (a starting layout from graph distances), `renderGraph`, `fromOpenCypher` and `fromGremlin` are plain TypeScript with zero `"nsh"` imports. Use them to lay out graphs headless, to draw into any Canvas 2D context, or to read Neptune results anywhere (and call `engine.dispose()` / `sim.dispose()` when finished with the optional Rust/WASM backend).
 
 ## How it works
 
 ```
-nsh.json          the nshm: exports "nsh-graph" (src/index.ts)
+nsh.json          the nshm: exports "nsh-graph" (src/index.ts) and "nsh-graph/core" (src/core.ts)
 Cargo.toml        the crate: the Rust module "nsh-graph/native" (native/src/lib.rs)
 src/
+  core.ts         headless / runtime-agnostic entrypoint (no "nsh" import)
   types.ts        data model and options
   simulation.ts   force simulation (link, charge, gravity, groups, alpha cooling)
   quadtree.ts     Barnes–Hut many-body force and collision grid on typed arrays
@@ -254,7 +252,7 @@ src/
   geometry.ts     edge shapes, hit testing, convex hulls
   engine.ts       state: data diffing, viewport, hover, selection, dragging, tweens
   render.ts       Canvas 2D drawing, label collision culling
-  palette.ts      categorical palette, ink contrast
+  palette.ts      categorical palette, CSS Color 4 / named color parsing, ink contrast
   controller.ts   imperative handle
   GraphView.tsx   the NSH component: canvas, frame loop, touch / mouse / wheel / pinch / keyboard
   GraphLegend.tsx legend component
@@ -264,7 +262,7 @@ src/
   neptune.ts      Amazon Neptune: openCypher and Gremlin results as graph data, an HTTPS client
   sigv4.ts        AWS Signature Version 4 (Neptune's IAM authentication) on WebCrypto
 native/src/
-  lib.rs          the native module: ForceLayout and GraphPainter, data in little-endian buffers
+  lib.rs          the native module: ForceLayout and GraphPainter, data in host-endian typed-array buffers
   sim.rs          the force simulation, step for step the same as simulation.ts
   paint.rs        edges and nodes traced as SVG path data, one path per batch
 ```

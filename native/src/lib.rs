@@ -10,8 +10,8 @@
 //!
 //! From then on `ForceSimulation` ticks here instead of in TypeScript. On QuickJS (every NSH platform but
 //! the web) that is the difference between a 1500-node layout moving at a few frames a second and at the
-//! display's rate. Data crosses as little-endian `f64` / `u32` / `i32` buffers in `Uint8Array`s, one copy
-//! each way per call.
+//! display's rate. Data crosses as native-endian `f64` / `u32` / `i32` typed-array buffers in `Uint8Array`s,
+//! one copy each way per call.
 
 use nsh_core::prelude::*;
 
@@ -37,7 +37,7 @@ const MAX_EDGE_BATCHES: usize = 254;
 #[inline]
 fn read_f64(bytes: &[u8], index: usize) -> f64 {
     let o = index * 8;
-    f64::from_le_bytes(bytes[o..o + 8].try_into().unwrap())
+    f64::from_ne_bytes(bytes[o..o + 8].try_into().unwrap())
 }
 
 fn rect(v: &[f64]) -> Result<Rect, String> {
@@ -114,6 +114,9 @@ impl GraphPainter {
             return Err("a node is 3 f64".into());
         }
         let n = nodes.len() / STRIDE;
+        if n > MAX_NODES {
+            return Err(format!("node count must be in 0..={MAX_NODES}, not {n}"));
+        }
         self.x.clear();
         self.y.clear();
         self.r.clear();
@@ -196,7 +199,7 @@ impl GraphPainter {
         let batch_count = batches as usize;
         let rect = rect(&view)?;
         let decimals = decimals(view.get(4));
-        let key_iter = keys.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+        let key_iter = keys.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap()));
         let out = paint::trace_nodes_iter(key_iter, batch_count, &self.x, &self.y, &self.r, &rect, decimals, &self.node_caps);
         self.node_caps.clear();
         self.node_caps.extend(out.iter().map(String::len));
@@ -262,9 +265,9 @@ impl ForceLayout {
             return Err("groups must hold i32 values".into());
         }
         let pairs = links.chunks_exact(8).map(|c| {
-            (u32::from_le_bytes(c[0..4].try_into().unwrap()), u32::from_le_bytes(c[4..8].try_into().unwrap()))
+            (u32::from_ne_bytes(c[0..4].try_into().unwrap()), u32::from_ne_bytes(c[4..8].try_into().unwrap()))
         });
-        let group_iter = groups.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()));
+        let group_iter = groups.chunks_exact(4).map(|c| i32::from_ne_bytes(c.try_into().unwrap()));
         self.sim.set_graph_iter(n, pairs, group_iter);
         self.nodes.resize(n);
         Ok(())
@@ -279,6 +282,9 @@ impl ForceLayout {
             return Err(format!("state must hold {IN} f64 per node"));
         }
         let n = state.len() / STRIDE;
+        if n > MAX_NODES {
+            return Err(format!("node count must be in 0..={MAX_NODES}, not {n}"));
+        }
         if n != self.nodes.len() {
             // setGraph was given another count: follow the state; links past n are skipped in apply_links.
             self.nodes.resize(n);
@@ -301,10 +307,10 @@ impl ForceLayout {
         let nodes = &self.nodes;
         for i in 0..n {
             for v in [nodes.x[i], nodes.y[i], nodes.vx[i], nodes.vy[i], nodes.fx[i], nodes.fy[i]] {
-                out.extend_from_slice(&v.to_le_bytes());
+                out.extend_from_slice(&v.to_ne_bytes());
             }
         }
-        out.extend_from_slice(&self.sim.alpha.to_le_bytes());
+        out.extend_from_slice(&self.sim.alpha.to_ne_bytes());
         Ok(out)
     }
 
@@ -319,6 +325,9 @@ impl ForceLayout {
             return Err(format!("state must hold {IN} f64 per node"));
         }
         let n = state.len() / STRIDE;
+        if n > MAX_NODES {
+            return Err(format!("node count must be in 0..={MAX_NODES}, not {n}"));
+        }
         self.nodes.resize(n);
         for (i, c) in state.chunks_exact(STRIDE).enumerate() {
             self.nodes.x[i] = read_f64(c, 0);
@@ -358,7 +367,7 @@ impl ForceLayout {
         }
         for c in entries.chunks_exact(STRIDE) {
             let i = read_f64(c, 0);
-            if i.is_finite() && i >= 0. && (i as usize) < self.nodes.len() {
+            if i.is_finite() && i >= 0. && i.fract() == 0. && (i as usize) < self.nodes.len() {
                 self.set_node(i as usize, read_f64(c, 1), read_f64(c, 2), read_f64(c, 3), read_f64(c, 4), read_f64(c, 5), false);
             }
         }
@@ -378,14 +387,14 @@ impl ForceLayout {
         let moved = self.sim.moved_pins();
         let mut out = Vec::with_capacity((n * 2 + 2 + moved.len() * 3) * 8);
         for i in 0..n {
-            out.extend_from_slice(&self.nodes.x[i].to_le_bytes());
-            out.extend_from_slice(&self.nodes.y[i].to_le_bytes());
+            out.extend_from_slice(&self.nodes.x[i].to_ne_bytes());
+            out.extend_from_slice(&self.nodes.y[i].to_ne_bytes());
         }
-        out.extend_from_slice(&self.sim.alpha.to_le_bytes());
-        out.extend_from_slice(&(moved.len() as f64).to_le_bytes());
+        out.extend_from_slice(&self.sim.alpha.to_ne_bytes());
+        out.extend_from_slice(&(moved.len() as f64).to_ne_bytes());
         for &i in moved {
             for v in [i as f64, self.nodes.fx[i], self.nodes.fy[i]] {
-                out.extend_from_slice(&v.to_le_bytes());
+                out.extend_from_slice(&v.to_ne_bytes());
             }
         }
         out
@@ -396,8 +405,8 @@ impl ForceLayout {
         let n = self.nodes.len();
         let mut out = Vec::with_capacity(n * 16);
         for i in 0..n {
-            out.extend_from_slice(&self.nodes.vx[i].to_le_bytes());
-            out.extend_from_slice(&self.nodes.vy[i].to_le_bytes());
+            out.extend_from_slice(&self.nodes.vx[i].to_ne_bytes());
+            out.extend_from_slice(&self.nodes.vy[i].to_ne_bytes());
         }
         out
     }
@@ -424,10 +433,10 @@ mod tests {
     use super::*;
 
     fn bytes(v: &[f64]) -> Vec<u8> {
-        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        v.iter().flat_map(|x| x.to_ne_bytes()).collect()
     }
     fn floats(b: &[u8]) -> Vec<f64> {
-        b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
+        b.chunks_exact(8).map(|c| f64::from_ne_bytes(c.try_into().unwrap())).collect()
     }
 
     /// A ring of `n` nodes with a chord, node 2 pinned.
@@ -435,12 +444,12 @@ mod tests {
         let mut l = ForceLayout::new();
         let mut pairs: Vec<u8> = Vec::new();
         for i in 0..n as u32 {
-            pairs.extend_from_slice(&i.to_le_bytes());
-            pairs.extend_from_slice(&((i + 1) % n as u32).to_le_bytes());
+            pairs.extend_from_slice(&i.to_ne_bytes());
+            pairs.extend_from_slice(&((i + 1) % n as u32).to_ne_bytes());
         }
-        pairs.extend_from_slice(&0u32.to_le_bytes());
-        pairs.extend_from_slice(&(n as u32 / 2).to_le_bytes());
-        let groups: Vec<u8> = (0..n as i32).flat_map(|i| (if i % 3 == 0 { 0i32 } else { -1i32 }).to_le_bytes()).collect();
+        pairs.extend_from_slice(&0u32.to_ne_bytes());
+        pairs.extend_from_slice(&(n as u32 / 2).to_ne_bytes());
+        let groups: Vec<u8> = (0..n as i32).flat_map(|i| (if i % 3 == 0 { 0i32 } else { -1i32 }).to_ne_bytes()).collect();
         l.set_graph(n as f64, pairs, groups).unwrap();
         let mut state = Vec::new();
         for i in 0..n {
@@ -557,7 +566,7 @@ mod tests {
         assert!(l.set_graph(2., Vec::new(), vec![0u8; 3]).is_err());
 
         // Overflow / sparse group IDs must not panic or OOM.
-        let bad_groups: Vec<u8> = [i32::MAX, 500_000_000i32, -10i32, 0i32].into_iter().flat_map(i32::to_le_bytes).collect();
+        let bad_groups: Vec<u8> = [i32::MAX, 500_000_000i32, -10i32, 0i32].into_iter().flat_map(i32::to_ne_bytes).collect();
         l.set_graph(4., Vec::new(), bad_groups).unwrap();
         l.load(bytes(smaller)).unwrap();
         let ran2 = floats(&l.run(2., 1., 0.));
@@ -596,5 +605,30 @@ mod tests {
         let legacy = p.trace_edges(vec![0, 1, 2, 255], style.clone()).unwrap();
         let batched = p.trace_edge_batches(vec![0, 1, 2, 255], 3., style).unwrap();
         assert_eq!(batched, legacy);
+    }
+
+    #[test]
+    fn patch_rejects_fractional_indices_and_moved_pins_deduplicate() {
+        let (mut l, mut s) = layout(6);
+        // Pin nodes 1, 2, and 3 with non-finite pins so all three are repaired on tick 1.
+        for i in [1, 2, 3] {
+            s[i * IN + 4] = f64::INFINITY;
+            s[i * IN + 5] = f64::NEG_INFINITY;
+        }
+        l.load(bytes(&s)).unwrap();
+        // Fractional index 0.5 must be ignored rather than truncated to node 0.
+        let orig_x0 = s[0];
+        l.patch(bytes(&[0.5, 999., 999., 999., 999., 10.])).unwrap();
+        let out = floats(&l.run(3., 1., 0.));
+        assert_ne!(out[0], 999.);
+        assert!((out[0] - orig_x0).abs() < 200.);
+        // Exactly 3 unique moved pins reported even across 3 iterations.
+        assert_eq!(out[6 * 2 + 1], 3.);
+        let mut pins = [out[6 * 2 + 2] as usize, out[6 * 2 + 5] as usize, out[6 * 2 + 8] as usize];
+        pins.sort_unstable();
+        assert_eq!(pins, [1, 2, 3]);
+        // Subsequent tick reports 0 moved pins (seen flags cleared cleanly).
+        let out2 = floats(&l.run(1., 0.5, 0.));
+        assert_eq!(out2[6 * 2 + 1], 0.);
     }
 }

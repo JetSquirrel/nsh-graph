@@ -4,3 +4,6 @@
 # their own `.cargo/config.toml`.
 [profile.dev.package.nsh-graph]
 opt-level = 3
+
+[profile.web-dev.package.nsh-graph]
+opt-level = 3

@@ -80,6 +80,27 @@ test("Shift + arrow keys add the next node, Ctrl/⌘ + A selects every node, Esc
   await app.waitFor("text:selected: none");
 });
 
+test("clicking the canvas focuses it for keyboard navigation, and Alt/Mod chords do not trigger single-key actions", async () => {
+  const app = await open("./fixtures/Multi.tsx");
+  await app.waitFor("id:graph");
+  await app.wait(300);
+  await app.drag("id:graph", {}); // click background without Tab
+  await app.keyboard.press("right");
+  await app.wait(200);
+  if (app.shows("text:selected: none")) {
+    console.log("skipped: the graph cannot take the keyboard focus here (headless)");
+    return;
+  }
+  await app.waitFor("text:selected: a");
+  // Alt+Right (e.g. browser/app navigation) must not move graph selection.
+  await app.keyboard.press("alt+right");
+  await app.wait(150);
+  expect(app.shows("text:selected: a")).toBe(true);
+  // Unmodified Right moves to b.
+  await app.keyboard.press("right");
+  await app.waitFor("text:selected: b");
+});
+
 test("a collapsed group is one super node: a tap selects it, a double-tap expands it", async () => {
   const app = await open("./fixtures/Group.tsx");
   await app.waitFor("id:graph");

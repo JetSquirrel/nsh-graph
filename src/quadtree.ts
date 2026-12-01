@@ -419,10 +419,10 @@ export class Collider {
       cyi = cellY[i];
       a = null;
       for (dx = -1; dx <= 1; dx++) {
-        tcx = cxi + dx;
+        tcx = (cxi + dx) | 0;
         hx = imul(tcx, 73856093);
         for (dy = -1; dy <= 1; dy++) {
-          tcy = cyi + dy;
+          tcy = (cyi + dy) | 0;
           for (j = table[(hx ^ imul(tcy, 19349663)) & mask]; j > i; j = next[j]) {
             // Only true neighbors (hash buckets can mix cells).
             if (cellX[j] !== tcx || cellY[j] !== tcy) continue;
