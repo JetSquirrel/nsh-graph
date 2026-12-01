@@ -46,7 +46,14 @@ export function* pivotLayout(
   // Squared distances, double centered: c[i][p] = -1/2 (d² - row mean - column mean + grand mean).
   const colMean = new Float64Array(k);
   const rowMean = new Float64Array(n);
-  const grand = squares(n, k, c, rowMean, colMean);
+  // A column at a time, adding up in the same order as one pass would.
+  let total = 0;
+  for (let p = 0; p < k; p++) {
+    total += squareColumn(p, n, k, c, rowMean, colMean);
+    yield;
+  }
+  for (let i = 0; i < n; i++) rowMean[i] /= k;
+  const grand = total / (n * k);
   yield;
   for (let i = 0; i < n; i += ROWS) {
     center(Math.min(n, i + ROWS), i, k, c, rowMean, colMean, grand);
@@ -69,7 +76,7 @@ export function* pivotLayout(
     project(i, Math.min(n, i + ROWS), k, c, v1, v2, out);
     yield;
   }
-  finish(n, ends, linkDistance, random, out);
+  yield* finishSteps(n, ends, linkDistance, random, out);
 }
 
 /** The links as compressed rows: node v's neighbors are adj[start[v] .. start[v + 1]). Loops are left out. */
@@ -139,24 +146,22 @@ function bfs(
   return next;
 }
 
-/** Squares the distances in c (row per node) in place, and gives their row, column and grand means. */
-function squares(n: number, k: number, c: Float64Array, rowMean: Float64Array, colMean: Float64Array): number {
-  var p, i, d, sum;
-  var grand = 0;
-  for (p = 0; p < k; p++) {
-    sum = 0;
-    for (i = 0; i < n; i++) {
-      d = c[i * k + p];
-      d *= d;
-      c[i * k + p] = d;
-      sum += d;
-      rowMean[i] += d;
-    }
-    colMean[p] = sum / n;
-    grand += sum;
+/**
+ * Squares column p of the distances in c (row per node) in place, adds it to the row sums, sets its column mean,
+ * and returns its sum.
+ */
+function squareColumn(p: number, n: number, k: number, c: Float64Array, rowMean: Float64Array, colMean: Float64Array): number {
+  var i, d;
+  var sum = 0;
+  for (i = 0; i < n; i++) {
+    d = c[i * k + p];
+    d *= d;
+    c[i * k + p] = d;
+    sum += d;
+    rowMean[i] += d;
   }
-  for (i = 0; i < n; i++) rowMean[i] /= k;
-  return grand / (n * k);
+  colMean[p] = sum / n;
+  return sum;
 }
 
 function center(i1: number, i0: number, k: number, c: Float64Array, rowMean: Float64Array, colMean: Float64Array, grand: number) {
@@ -231,32 +236,67 @@ function project(i0: number, i1: number, k: number, c: Float64Array, v1: Float64
 
 /**
  * Centers the layout, scales it so the mean edge is `linkDistance` long, and adds a little jitter, so nodes the
- * pivots cannot tell apart (the leaves of a star) do not start on top of each other.
+ * pivots cannot tell apart (the leaves of a star) do not start on top of each other. In slices of `ROWS` nodes or
+ * edges, which add up in the same order as one pass would.
  */
-function finish(n: number, ends: ArrayLike<number>, linkDistance: number, random: () => number, out: Float64Array) {
-  var i, a, b;
-  var cx = 0;
-  var cy = 0;
-  for (i = 0; i < n; i++) {
+function* finishSteps(
+  n: number, ends: ArrayLike<number>, linkDistance: number, random: () => number, out: Float64Array,
+): Generator<void, void, void> {
+  const sums = new Float64Array(3); // x, y; then the edges' total length
+  for (let i = 0; i < n; i += ROWS) {
+    sumPositions(i, Math.min(n, i + ROWS), out, sums);
+    yield;
+  }
+  const cx = sums[0] / n;
+  const cy = sums[1] / n;
+  const m = ends.length >> 1;
+  let counted = 0;
+  for (let i = 0; i < m; i += ROWS) {
+    counted += sumEdges(i, Math.min(m, i + ROWS), ends, out, sums);
+    yield;
+  }
+  const mean = counted > 0 ? sums[2] / counted : 0;
+  const scale = mean > 1e-9 ? linkDistance / mean : 1;
+  for (let i = 0; i < n; i += ROWS) {
+    jitter(i, Math.min(n, i + ROWS), cx, cy, scale, linkDistance, random, out);
+    yield;
+  }
+}
+
+function sumPositions(i0: number, i1: number, out: Float64Array, sums: Float64Array) {
+  var i;
+  var cx = sums[0];
+  var cy = sums[1];
+  for (i = i0; i < i1; i++) {
     cx += out[2 * i];
     cy += out[2 * i + 1];
   }
-  cx /= n;
-  cy /= n;
-  var m = ends.length >> 1;
-  var total = 0;
+  sums[0] = cx;
+  sums[1] = cy;
+}
+
+/** Adds the lengths of edges i0..i1 (loops left out) to sums[2], and returns how many it added. */
+function sumEdges(i0: number, i1: number, ends: ArrayLike<number>, out: Float64Array, sums: Float64Array): number {
+  var i, a, b;
+  var total = sums[2];
   var counted = 0;
-  for (i = 0; i < m; i++) {
+  for (i = i0; i < i1; i++) {
     a = ends[2 * i];
     b = ends[2 * i + 1];
     if (a === b) continue;
     total += Math.hypot(out[2 * a] - out[2 * b], out[2 * a + 1] - out[2 * b + 1]);
     counted++;
   }
-  var mean = counted > 0 ? total / counted : 0;
-  var scale = mean > 1e-9 ? linkDistance / mean : 1;
-  var angle, r;
-  for (i = 0; i < n; i++) {
+  sums[2] = total;
+  return counted;
+}
+
+function jitter(
+  i0: number, i1: number, cx: number, cy: number, scale: number, linkDistance: number, random: () => number,
+  out: Float64Array,
+) {
+  var i, angle, r;
+  for (i = i0; i < i1; i++) {
     angle = random() * Math.PI * 2;
     r = linkDistance * 0.15 * random();
     out[2 * i] = (out[2 * i] - cx) * scale + Math.cos(angle) * r;

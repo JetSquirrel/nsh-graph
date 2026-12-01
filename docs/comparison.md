@@ -138,16 +138,16 @@ earlier tables: grids that work didn't touch took up to twice as long to load as
 
 | Grid | Nodes + links | TS load (total) | TS step | TS frame | Rust load (total) | Rust step | Rust frame |
 |---|---|---|---|---|---|---|---|
-| 20 × 20 | 1,160 | 82 ms (191 ms) | 18 ms | 4 ms | 62 ms (94 ms) | 2 ms | 2 ms |
-| 30 × 30 | 2,640 | 128 ms (270 ms) | 24 ms | 8 ms | 59 ms (203 ms) | 5 ms | 7 ms |
-| 44 × 44 | 5,720 | 149 ms (363 ms) | 52 ms | 14 ms | 110 ms (342 ms) | 3 ms | 12 ms |
-| 66 × 66 | 12,936 | 92 ms (556 ms) | 153 ms | 34 ms | 114 ms (636 ms) | 8 ms | 23 ms |
-| 99 × 99 | 29,205 | 113 ms (1.5 s) | 340 ms | 82 ms | 167 ms (1.5 s) | 13 ms | 51 ms |
-| 121 × 121 | 43,681 | 141 ms (1.6 s) | 498 ms | 126 ms | 185 ms (1.6 s) | 23 ms | 80 ms |
-| 147 × 147 | 64,533 | 210 ms (2.3 s) | 800 ms | 199 ms | 274 ms (2.3 s) | 31 ms | 124 ms |
-| 180 × 180 | 96,840 | 293 ms (3.6 s) | 1,289 ms | 286 ms | 373 ms (3.7 s) | 49 ms | 185 ms |
-| 220 × 220 | 144,760 | 498 ms (5.7 s) | **1,855 ms** | | 529 ms (5.2 s) | 80 ms | 263 ms |
-| 268 × 268 | 214,936 | | | | 743 ms (7.8 s) | 120 ms | 400 ms |
+| 20 × 20 | 1,160 | 82 ms (191 ms) | 18 ms | 4 ms | 63 ms (99 ms) | 1 ms | 2 ms |
+| 30 × 30 | 2,640 | 128 ms (270 ms) | 24 ms | 8 ms | 95 ms (186 ms) | 2 ms | 4 ms |
+| 44 × 44 | 5,720 | 149 ms (363 ms) | 52 ms | 14 ms | 90 ms (258 ms) | 3 ms | 9 ms |
+| 66 × 66 | 12,936 | 92 ms (556 ms) | 153 ms | 34 ms | 98 ms (573 ms) | 5 ms | 23 ms |
+| 99 × 99 | 29,205 | 113 ms (1.5 s) | 340 ms | 82 ms | 150 ms (1.5 s) | 13 ms | 53 ms |
+| 121 × 121 | 43,681 | 141 ms (1.6 s) | 498 ms | 126 ms | 156 ms (1.6 s) | 19 ms | 76 ms |
+| 147 × 147 | 64,533 | 210 ms (2.3 s) | 800 ms | 199 ms | 176 ms (2.3 s) | 29 ms | 117 ms |
+| 180 × 180 | 96,840 | 293 ms (3.6 s) | 1,289 ms | 286 ms | 315 ms (3.8 s) | 67 ms | 175 ms |
+| 220 × 220 | 144,760 | 498 ms (5.7 s) | **1,855 ms** | | 365 ms (5.4 s) | 68 ms | 267 ms |
+| 268 × 268 | 214,936 | | | | 465 ms (7.9 s) | 120 ms | 462 ms |
 | 328 × 328 | 322,096 | | | | **out of memory** | | |
 
 In an app, `GraphView` loads graphs of up to 20,000 nodes + links in one call, and slices only larger ones.
@@ -157,15 +157,17 @@ What it shows:
 - **The Rust backend draws up to 214,936 nodes + links, and TypeScript up to 96,840.** The Rust backend stops on
   memory: the next size runs out of NSH's 256 MB heap. TypeScript now stops on time: at 220 × 220 a layout step
   takes 1,855 ms, past the 1.8 s the bench allows itself under NSH's 2 s. Loading in slices keeps the app
-  answering, but the longest pause grows with the graph, to 743 ms at 268 × 268. Before loading was sliced,
+  answering, but the longest pause grows with the graph, to 465 ms at 268 × 268 (it was 743 ms before pivot MDS
+  and the map of nodes by id were sliced too). That pause is the commit, which swaps the new graph in at once:
+  handing it to the layout, the first layout ticks before the first frame, and fitting the view. Before loading was sliced,
   both stopped at 96,840, because the load ran past 2 s in one call. Before the memory work, the Rust backend
   stopped at 144,760 and TypeScript at 96,840, both on memory.
 - **Memory is still the limit.** Each node and edge still costs a few JS objects: the view's node, the edge,
   its resolved copy with an id, and an entry in the maps by id. Neighbors, incident edges and the links the
   layout gets are typed arrays already. See [Memory per item](#memory-per-item).
 - **Drawing it isn't the same as moving it.** With TypeScript, a step plus a frame stays under 100 ms (10 frames
-  a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 99 × 99 (29,205); 121 × 121 is
-  just over (103 ms).
+  a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 121 × 121 (43,681): 95 ms in this
+  run, and 103 ms in one before it, so right at the line.
 - **Next to the browser libraries.** In his list, 214,936 is ahead of vis-network (140K), Alchemy
   (60K), ECharts (44K), Cytoscape.js and G6 (5.7K). It is behind the WebGL and GPU renderers (sigma.js,
   cosmos.gl, echarts-gl, VivaGraphJS: 480K+, never froze). The rules differ, though: NSH allows 2 s rather than

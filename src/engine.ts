@@ -557,12 +557,24 @@ export class GraphEngine<N = unknown, E = unknown> {
     yield;
     yield* this.placeStagedNodes(proj.drawn, proj.adjacency);
 
+    // The data's nodes by id, made ahead: on a big graph the map alone takes a good part of the commit.
+    const model = new Map<string, EngineNode<N>>();
+    const modelNodes: EngineNode<N>[] = new Array(stagedModel.modelNodes.length);
+    for (let i = 0; i < stagedModel.modelNodes.length; i++) {
+      if ((i & CHUNK_MASK) === CHUNK_MASK) yield;
+      const m = stagedModel.modelNodes[i];
+      model.set(m.id, m.ref);
+      modelNodes[i] = m.ref;
+    }
+
     // Single synchronous atomic commit: no yields past this point.
-    this.commitStaged(stagedModel, proj, hubDegree, maxDegree, alpha);
+    this.commitStaged(stagedModel, model, modelNodes, proj, hubDegree, maxDegree, alpha);
   }
 
   private commitStaged(
     stagedModel: StagedModel<N, E>,
+    model: Map<string, EngineNode<N>>,
+    modelNodes: EngineNode<N>[],
     proj: StagedProjection<N, E>,
     hubDegree: number,
     maxDegree: number,
@@ -576,8 +588,6 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.tween = null;
 
     // Update model nodes (including hidden members of collapsed groups).
-    const model = new Map<string, EngineNode<N>>();
-    const modelNodes: EngineNode<N>[] = new Array(stagedModel.modelNodes.length);
     for (let i = 0; i < stagedModel.modelNodes.length; i++) {
       const m = stagedModel.modelNodes[i];
       const ref = m.ref;
@@ -585,8 +595,6 @@ export class GraphEngine<N = unknown, E = unknown> {
       ref.group = m.group;
       ref.category = m.category;
       ref.modelIndex = i;
-      model.set(m.id, ref);
-      modelNodes[i] = ref;
     }
 
     // Apply staged drawn-node metadata and placed positions onto the node objects.
@@ -864,6 +872,7 @@ export class GraphEngine<N = unknown, E = unknown> {
         const xy = new Float64Array(drawn.length * 2);
         yield* pivotLayout(drawn.length, ends, this.sim.config.linkDistance, this.random, xy);
         for (let i = 0; i < drawn.length; i++) {
+          if ((++work & CHUNK_MASK) === 0) yield;
           const d = drawn[i];
           const own = Number.isFinite(d.node.x) && Number.isFinite(d.node.y);
           d.x = own ? d.node.x! : xy[2 * i];
@@ -1223,16 +1232,7 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   private computeBounds(): GraphBounds | null {
     if (this.boundsCache && this.boundsCache.version === this.geometryVersion) return this.boundsCache.bounds;
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const n of this.nodes) {
-      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
-      const r = Number.isFinite(n.r) && n.r > 0 ? n.r : 0;
-      if (n.x - r < x0) x0 = n.x - r;
-      if (n.y - r < y0) y0 = n.y - r;
-      if (n.x + r > x1) x1 = n.x + r;
-      if (n.y + r > y1) y1 = n.y + r;
-    }
-    const bounds = Number.isFinite(x0) ? { x0, y0, x1, y1 } : null;
+    const bounds = nodeBounds(this.nodes);
     this.boundsCache = { version: this.geometryVersion, bounds };
     return bounds;
   }
@@ -2107,6 +2107,29 @@ export function mergeGraphData<N, E>(data: GraphDataInput<N, E>, more: GraphData
   addEdges(data.edges);
   addEdges(more.edges);
   return { nodes: [...nodes.values()], edges: [...edges.values()] };
+}
+
+/**
+ * The box around the nodes with finite positions, radii included (null when none has one). Written for QuickJS,
+ * which runs it several times faster than `for...of` with `Number.isFinite`: an indexed loop, `var` locals, and
+ * `v - v === 0`, which is true exactly when v is finite.
+ */
+function nodeBounds(nodes: readonly { x: number; y: number; r: number }[]): GraphBounds | null {
+  var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  var i, n, x, y, r;
+  for (i = 0; i < nodes.length; i++) {
+    n = nodes[i];
+    x = n.x;
+    y = n.y;
+    if (!(x - x === 0 && y - y === 0)) continue;
+    r = n.r;
+    if (!(r - r === 0 && r > 0)) r = 0;
+    if (x - r < x0) x0 = x - r;
+    if (y - r < y0) y0 = y - r;
+    if (x + r > x1) x1 = x + r;
+    if (y + r > y1) y1 = y + r;
+  }
+  return x0 - x0 === 0 ? { x0, y0, x1, y1 } : null;
 }
 
 /**
