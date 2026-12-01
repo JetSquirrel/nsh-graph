@@ -1,6 +1,7 @@
 // Collapsing groups (communities) into super nodes.
 import { describe, expect, test } from "nsh/test";
 import { GraphEngine, type EngineEvent } from "../src/engine";
+import { adjacencySteps, superId } from "../src/groups";
 import { OTHER, PALETTE_LIGHT } from "../src/palette";
 import { renderGraph, type Ctx2D, type RenderTheme } from "../src/render";
 import type { GraphData } from "../src/types";
@@ -279,5 +280,56 @@ describe("groups", () => {
       settle(e);
       for (const n of e.nodes) expect(Number.isFinite(n.x) && Number.isFinite(n.y)).toBe(true);
     }
+  });
+});
+
+describe("adjacency", () => {
+  const rows = (start: Uint32Array, items: Uint32Array) =>
+    Array.from({ length: start.length - 1 }, (_, i) => Array.from(items.subarray(start[i], start[i + 1])));
+  const build = (n: number, edges: { source: number; target: number }[], chunkMask = 1023) => {
+    const g = adjacencySteps(n, edges, chunkMask);
+    for (;;) {
+      const r = g.next();
+      if (r.done) return r.value;
+    }
+  };
+
+  test("neighbors are distinct, without the node itself; incident edges list a loop once; both in edge order", () => {
+    // 0–1 twice (parallel, once each way), a loop on 1, 2–0, and 3 alone.
+    const edges = [
+      { source: 0, target: 1 },
+      { source: 1, target: 0 },
+      { source: 1, target: 1 },
+      { source: 2, target: 0 },
+    ];
+    const a = build(4, edges);
+    expect(rows(a.nbrStart, a.nbr)).toEqual([[1, 2], [0], [0], []]);
+    expect(rows(a.incStart, a.inc)).toEqual([[0, 1, 3], [0, 1, 2], [3], []]);
+    expect(a.nbr.length).toBe(4); // trimmed to the distinct neighbors
+  });
+
+  test("built in slices, the result is the same", () => {
+    const edges = Array.from({ length: 500 }, (_, k) => ({ source: k % 97, target: (k * 7 + 3) % 97 }));
+    const whole = build(97, edges);
+    const sliced = build(97, edges, 3);
+    expect(Array.from(sliced.nbr)).toEqual(Array.from(whole.nbr));
+    expect(Array.from(sliced.inc)).toEqual(Array.from(whole.inc));
+  });
+
+  test("no nodes, no edges", () => {
+    const a = build(0, []);
+    expect(Array.from(a.nbrStart)).toEqual([0]);
+    expect(a.nbr.length + a.inc.length).toBe(0);
+  });
+
+  test("a collapsed group's focus is its super node's neighbors and its bundled edges", () => {
+    const e = sized();
+    e.setData(communities());
+    e.toggleGroup("g");
+    e.setSelected({ kind: "group", id: "g" });
+    const f = e.focus()!;
+    expect([...f.nodes].map((i) => e.nodes[i].id).sort()).toEqual(["b1", "x", superId("g")].sort());
+    // a1→x and a2→x bundle into one, x→a3 stays itself, and a1→b1; edges inside the group are gone.
+    expect([...f.edges].map((i) => e.edges[i].bundle?.length ?? 0).sort()).toEqual([1, 1, 2]);
   });
 });

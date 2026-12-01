@@ -5,6 +5,7 @@
  */
 import { edgeDistance, edgeShape, strokeWidth, type EdgeShape, type Pt } from "./geometry";
 import {
+  EMPTY_ADJACENCY,
   SEP,
   applyExpandTravel,
   bundleId,
@@ -13,6 +14,7 @@ import {
   groupIdsOf,
   projectDrawnGraphSteps,
   superId as groupSuperId,
+  type Adjacency,
   type StagedDrawnNode,
   type StagedModelNode,
   type StagedProjection,
@@ -47,8 +49,6 @@ export interface EngineNode<N = unknown> extends SimNode {
   node: GraphNode<N>;
   degree: number;
   category: string;
-  /** Neighbor indices (either direction, self excluded). */
-  neighbors: Set<number>;
   /** Whether `pinned` came from the data (so a later `pinned: false` releases it). */
   pinnedByData: boolean;
   /** For a collapsed group's super node, the group's id; null for the data's own nodes. */
@@ -230,8 +230,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   /** What is drawn, by id: the visible nodes of the data and the super nodes of collapsed groups. */
   private byId = new Map<string, EngineNode<N>>();
   private edgeById = new Map<string, EngineEdge<E>>();
-  /** Incident drawn edge indices per drawn node index, for O(deg) focus computation. */
-  private drawnIncident: number[][] = [];
+  /** The drawn nodes' neighbors and incident edges, for O(deg) focus computation. */
+  private adj: Adjacency = EMPTY_ADJACENCY;
   /** Every node of the data by id, members of collapsed groups too (they keep their positions there). */
   private model = new Map<string, EngineNode<N>>();
   private modelNodes: EngineNode<N>[] = [];
@@ -578,7 +578,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     const { hubDegree, maxDegree } = computeHubs(proj.drawn);
     computeRadii(proj.drawn, this.options.nodeSizing);
     yield;
-    yield* this.placeStagedNodes(proj.drawn);
+    yield* this.placeStagedNodes(proj.drawn, proj.adjacency);
 
     // Single synchronous atomic commit: no yields past this point.
     this.commitStaged(stagedModel, proj, hubDegree, maxDegree, alpha);
@@ -613,7 +613,6 @@ export class GraphEngine<N = unknown, E = unknown> {
 
     // Apply staged drawn-node metadata and placed positions onto the node objects.
     const nodes: EngineNode<N>[] = new Array(proj.drawn.length);
-    const drawnIncident: number[][] = new Array(proj.drawn.length);
     for (let i = 0; i < proj.drawn.length; i++) {
       const d = proj.drawn[i];
       const ref = d.ref;
@@ -624,7 +623,6 @@ export class GraphEngine<N = unknown, E = unknown> {
       ref.superOf = d.superOf;
       ref.members = d.members;
       ref.degree = d.degree;
-      ref.neighbors = d.neighbors;
       ref.r = d.r;
       if (Number.isNaN(ref.x) || Number.isNaN(ref.y)) {
         ref.x = d.x;
@@ -639,7 +637,6 @@ export class GraphEngine<N = unknown, E = unknown> {
         ref.pinnedByData = false;
       }
       nodes[i] = ref;
-      drawnIncident[i] = d.incident;
     }
 
     this.model = model;
@@ -653,7 +650,7 @@ export class GraphEngine<N = unknown, E = unknown> {
 
     this.nodes = nodes;
     this.edges = proj.edges;
-    this.drawnIncident = drawnIncident;
+    this.adj = proj.adjacency;
     this.customEdges = proj.customEdges;
     this.bundleCount = proj.bundleCount;
     this.byId = proj.byId;
@@ -867,7 +864,8 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.radiiVersion++;
   }
 
-  private *placeStagedNodes(drawn: StagedDrawnNode<N>[]): Generator<void, void, void> {
+  private *placeStagedNodes(drawn: StagedDrawnNode<N>[], adj: Adjacency): Generator<void, void, void> {
+    const { nbrStart, nbr } = adj;
     const fresh: StagedDrawnNode<N>[] = [];
     for (const d of drawn) if (Number.isNaN(d.x)) fresh.push(d);
     let work = 0;
@@ -876,8 +874,15 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.pivotPlaced = false;
     if (placedBefore === 0 && fresh.length >= PIVOT_MIN_NODES && this.options.layout === "force") {
       // Every node is new: start from graph distances.
-      const ends: number[] = [];
-      for (let i = 0; i < drawn.length; i++) for (const j of drawn[i].neighbors) if (j > i) ends.push(i, j);
+      // Each pair of neighbors once (both lists have it, so there are nbr.length / 2).
+      const ends = new Uint32Array(nbr.length);
+      let o = 0;
+      for (let i = 0; i < drawn.length; i++) {
+        for (let p = nbrStart[i], end = nbrStart[i + 1]; p < end; p++) {
+          const j = nbr[p];
+          if (j > i) { ends[o++] = i; ends[o++] = j; }
+        }
+      }
       if (ends.length > 0) {
         const xy = new Float64Array(drawn.length * 2);
         yield* pivotLayout(drawn.length, ends, this.sim.config.linkDistance, this.random, xy);
@@ -905,8 +910,8 @@ export class GraphEngine<N = unknown, E = unknown> {
           continue;
         }
         let anchor: StagedDrawnNode<N> | null = null;
-        for (const j of n.neighbors) {
-          const m = drawn[j];
+        for (let p = nbrStart[n.index], end = nbrStart[n.index + 1]; p < end; p++) {
+          const m = drawn[nbr[p]];
           if (!Number.isNaN(m.x)) { anchor = m; break; }
         }
         if (anchor && (placedBefore > 0 || pass > 0)) {
@@ -1691,9 +1696,8 @@ export class GraphEngine<N = unknown, E = unknown> {
       const nodes = new Set(sel);
       const edges = new Set<number>();
       for (const i of sel) {
-        for (const j of this.nodes[i].neighbors) nodes.add(j);
-        const inc = this.drawnIncident[i];
-        if (inc) for (const ei of inc) edges.add(ei);
+        this.addNeighbors(i, nodes);
+        this.addIncident(i, edges);
       }
       return { nodes, edges };
     }
@@ -1706,13 +1710,29 @@ export class GraphEngine<N = unknown, E = unknown> {
         : null);
     if (!f || f.index < 0) return null;
     if (f.kind === "node") {
-      const nodes = new Set(this.nodes[f.index].neighbors);
+      const nodes = new Set<number>();
+      this.addNeighbors(f.index, nodes);
       nodes.add(f.index);
-      const edges = new Set<number>(this.drawnIncident[f.index] ?? []);
+      const edges = new Set<number>();
+      this.addIncident(f.index, edges);
       return { nodes, edges };
     }
     const e = this.edges[f.index];
     return { nodes: new Set([e.source, e.target]), edges: new Set([f.index]) };
+  }
+
+  /** Adds drawn node i's neighbors to `into`. */
+  private addNeighbors(i: number, into: Set<number>) {
+    const { nbrStart, nbr } = this.adj;
+    if (i + 1 >= nbrStart.length) return;
+    for (let p = nbrStart[i], end = nbrStart[i + 1]; p < end; p++) into.add(nbr[p]);
+  }
+
+  /** Adds drawn node i's incident edges to `into`. */
+  private addIncident(i: number, into: Set<number>) {
+    const { incStart, inc } = this.adj;
+    if (i + 1 >= incStart.length) return;
+    for (let p = incStart[i], end = incStart[i + 1]; p < end; p++) into.add(inc[p]);
   }
 
   /**
@@ -2116,7 +2136,6 @@ function newEngineNode<N>(id: string, node: GraphNode<N>): EngineNode<N> {
     group: null,
     degree: 0,
     category: "",
-    neighbors: new Set(),
     pinnedByData: false,
     superOf: null,
     members: 0,

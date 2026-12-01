@@ -83,13 +83,12 @@ test("memory: data, nodes only", async () => {
 const DROPS: Record<string, (e: Record<string, unknown>) => void> = {
   edges: (e) => { e.edges = []; },
   edgeById: (e) => { e.edgeById = new Map(); },
-  drawnIncident: (e) => { e.drawnIncident = []; },
   modelEdges: (e) => { e.modelEdges = []; },
   modelIncident: (e) => { e.modelIncident = new Map(); },
   modelDegree: (e) => { e.modelDegree = new Map(); },
   simLinks: (e) => { (e.sim as Record<string, unknown>).links = []; },
   shapes: (e) => { e.shapes = []; e.shapeStamp = []; },
-  neighbors: (e) => { for (const n of e.nodes as { neighbors: unknown }[]) n.neighbors = null; },
+  adjacency: (e) => { e.adj = { nbrStart: new Uint32Array(1), nbr: new Uint32Array(0), incStart: new Uint32Array(1), inc: new Uint32Array(0) }; },
 };
 for (const name of Object.keys(DROPS)) {
   test(`memory: drop ${name}`, async () => {

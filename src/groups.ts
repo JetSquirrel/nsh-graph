@@ -50,11 +50,76 @@ export interface StagedDrawnNode<N> {
   superOf: string | null;
   members: number;
   degree: number;
-  neighbors: Set<number>;
-  incident: number[];
   x: number;
   y: number;
   r: number;
+}
+
+/**
+ * The drawn graph's adjacency as compressed rows: node i's distinct neighbors (itself left out) are
+ * `nbr[nbrStart[i] .. nbrStart[i + 1])` and its incident edges (a loop once) `inc[incStart[i] .. incStart[i + 1])`,
+ * both in edge order. Four typed arrays instead of a `Set` and an array per node, which cost about 550 bytes a
+ * node in QuickJS: these cost about 8 bytes per edge end.
+ */
+export interface Adjacency {
+  nbrStart: Uint32Array;
+  nbr: Uint32Array;
+  incStart: Uint32Array;
+  inc: Uint32Array;
+}
+
+export const EMPTY_ADJACENCY: Adjacency = {
+  nbrStart: new Uint32Array(1),
+  nbr: new Uint32Array(0),
+  incStart: new Uint32Array(1),
+  inc: new Uint32Array(0),
+};
+
+/** Builds the `Adjacency` of `n` nodes and `edges`, yielding every `chunkMask + 1` items of work. */
+export function* adjacencySteps(
+  n: number,
+  edges: readonly { source: number; target: number }[],
+  chunkMask: number,
+): Generator<void, Adjacency, void> {
+  let work = 0;
+  const m = edges.length;
+  const incStart = new Uint32Array(n + 1);
+  for (let k = 0; k < m; k++) {
+    if ((++work & chunkMask) === 0) yield;
+    const s = edges[k].source;
+    const t = edges[k].target;
+    incStart[s + 1]++;
+    if (s !== t) incStart[t + 1]++;
+  }
+  for (let i = 0; i < n; i++) incStart[i + 1] += incStart[i];
+  const inc = new Uint32Array(incStart[n]);
+  const fill = incStart.slice(0, n);
+  for (let k = 0; k < m; k++) {
+    if ((++work & chunkMask) === 0) yield;
+    const s = edges[k].source;
+    const t = edges[k].target;
+    inc[fill[s]++] = k;
+    if (s !== t) inc[fill[t]++] = k;
+  }
+  // Neighbors in the order their first edge comes; parallel edges give one. `seen[j] === i`: j is listed for i.
+  const seen = new Int32Array(n).fill(-1);
+  const nbrStart = new Uint32Array(n + 1);
+  let nbr = new Uint32Array(inc.length);
+  let o = 0;
+  for (let i = 0; i < n; i++) {
+    if ((++work & chunkMask) === 0) yield;
+    nbrStart[i] = o;
+    for (let p = incStart[i], end = incStart[i + 1]; p < end; p++) {
+      const e = edges[inc[p]];
+      const j = e.source === i ? e.target : e.source;
+      if (j === i || seen[j] === i) continue;
+      seen[j] = i;
+      nbr[o++] = j;
+    }
+  }
+  nbrStart[n] = o;
+  if (o < nbr.length) nbr = nbr.slice(0, o);
+  return { nbrStart, nbr, incStart, inc };
 }
 
 /** Output of staging a draw-graph projection before committing it atomically onto `GraphEngine`. */
@@ -71,6 +136,7 @@ export interface StagedProjection<N, E> {
   anchors: Map<string, Pt>;
   links: { source: number; target: number }[];
   packedEdges: Uint8Array | null;
+  adjacency: Adjacency;
 }
 
 export interface ProjectInput<N, E> {
@@ -203,8 +269,6 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
         superOf: null,
         members: 0,
         degree: 0,
-        neighbors: new Set(),
-        incident: [],
         x: m.x,
         y: m.y,
         r: 0,
@@ -252,8 +316,6 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
       superOf: g,
       members: members.length,
       degree: 0,
-      neighbors: new Set(),
-      incident: [],
       x: sx,
       y: sy,
       r: 0,
@@ -316,7 +378,7 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     bundleCount++;
   }
 
-  // Number parallel edges and loops, and count degrees, neighbors, and incident edges as drawn.
+  // Number parallel edges and loops, and count degrees as drawn (neighbors and incident edges: `adjacencySteps`).
   const pairCount = new Map<string, number>();
   const pairs: string[] = [];
   const edgeById = new Map<string, EngineEdge<E>>();
@@ -330,17 +392,10 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     e.loopIndex = nth;
     pairs.push(pair);
     edgeById.set(e.id, e);
-    s.incident.push(e.index);
-    if (s !== t) {
-      s.degree++;
-      t.degree++;
-      s.neighbors.add(t.index);
-      t.neighbors.add(s.index);
-      t.incident.push(e.index);
-    } else {
-      s.degree++;
-    }
+    s.degree++;
+    if (s !== t) t.degree++;
   }
+  const adjacency = yield* adjacencySteps(drawn.length, edges, chunkMask);
 
   const customEdges: number[] = [];
   for (let i = 0; i < edges.length; i++) {
@@ -391,5 +446,6 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     anchors,
     links,
     packedEdges,
+    adjacency,
   };
 }

@@ -155,9 +155,10 @@ What it shows:
   time. Loading in slices keeps the app answering, with no pause over 211 ms, and the next size up runs out of
   NSH's 256 MB heap. The TypeScript layout keeps its own per-node state in JS, so it runs out one size earlier.
   Before loading was sliced, both stopped at 96,840, because the load ran past 2 s in one call.
-- **Memory is the next limit.** Each node and edge costs several JS objects: the view's node, a set of its
-  neighbors, the edge with its resolved id, and keys for numbering parallel edges. Leaner storage (typed arrays
-  for neighbors and edge ends, numeric pair keys) would let larger graphs fit.
+- **Memory is the next limit.** Each node and edge costs several JS objects: the view's node, the edge with its
+  resolved id, its incident lists in the data, and keys for numbering parallel edges. The drawn graph's
+  neighbors and incident edges are already typed arrays (compressed rows); doing the same for the rest (edge
+  ends, the data's incident lists, numeric pair keys) would let larger graphs fit.
 - **Drawing it isn't the same as moving it.** With TypeScript, a step plus a frame stays under 100 ms (10 frames
   a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 121 × 121 (43,681).
 - **Next to the browser libraries.** In his list, 144,760 sits next to vis-network (140K), ahead of Alchemy
@@ -205,8 +206,10 @@ vary with the window, and the headless numbers above are the ones to compare.
 ### Memory per item
 
 `perf/memory.test.ts` measures what a stage holds: it allocates 1 MB blocks until NSH stops it. On the 180 × 180
-grid (96,840 nodes + links), the data costs about 165 bytes per item, and the engine adds about 1,400 bytes per
-item: about 1 KB per node and 1.6 KB per link. Dropping the engine doesn't give its memory back during the run,
+grid (96,840 nodes + links), the data costs about 165 bytes per item, and the engine adds about 1,125 bytes per
+item. It added 1,400 until the drawn graph's neighbors and incident edges moved from a `Set` and an array per node
+into four typed arrays (`Adjacency` in `src/groups.ts`): 104 MB instead of 136 MB. That also keeps 220 × 220 within
+the cap: on the same day, without it, the Rust backend ran out of memory at that size. Dropping the engine doesn't give its memory back during the run,
 because QuickJS collects cycles only when the app is idle. So the peak during a load is what counts against the
 256 MB cap. To fit 479,200 nodes + links, items need to cost about 350 bytes: typed arrays instead of an object
 per node and link, and no reference cycles.
