@@ -430,3 +430,72 @@ describe("drawn edges as columns", () => {
     expect(e.edges.length).toBe(8);
   });
 });
+
+describe("edge ids", () => {
+  /** The ids as the engine gave them before they were made on demand: every id made and checked in one set. */
+  function reference(data: GraphData): string[] {
+    const nodes = new Set(data.nodes.map((n) => n.id));
+    const ids = new Set<string>();
+    const pairCount = new Map<string, number>();
+    const out: string[] = [];
+    for (const edge of data.edges) {
+      if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue;
+      const pair = edge.from < edge.to ? `${edge.from}\u{e000}${edge.to}` : `${edge.to}\u{e000}${edge.from}`;
+      const nth = pairCount.get(pair) ?? 0;
+      pairCount.set(pair, nth + 1);
+      let id = edge.id ?? `${edge.from}->${edge.to}#${nth}`;
+      if (ids.has(id)) {
+        const base = id;
+        let suffix = out.length;
+        do id = `${base}~${suffix++}`;
+        while (ids.has(id));
+      }
+      ids.add(id);
+      out.push(id);
+    }
+    return out;
+  }
+
+  function random(seed: number) {
+    let s = seed;
+    return () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+  }
+
+  test("are what they were: made ones numbered per pair, repeats renamed, also when node ids could make the same one", () => {
+    const tricky = ["a", "b", "a-", ">b", "a->", "b#0", "c", "-", ">", "x->y", "#1"];
+    for (let seed = 1; seed <= 40; seed++) {
+      const r = random(seed);
+      // Even seeds: plain node ids (made ids are made on demand); odd: ids with "->" (all made and checked).
+      const pool = seed % 2 === 0 ? tricky.filter((id) => !id.includes("->")) : tricky;
+      const nodes = pool.map((id) => ({ id }));
+      const edges = Array.from({ length: 60 }, () => {
+        const from = pool[Math.floor(r() * pool.length)];
+        const to = r() < 0.1 ? "missing" : pool[Math.floor(r() * pool.length)];
+        const pick = r();
+        const id =
+          pick < 0.5 ? undefined
+          : pick < 0.7 ? `e${Math.floor(r() * 8)}`
+          : pick < 0.8 && seed % 4 === 1 ? `${from}->${to}#${Math.floor(r() * 3)}`
+          : `own${Math.floor(r() * 30)}`;
+        return id === undefined ? { from, to } : { id, from, to };
+      });
+      const data = { nodes, edges };
+      const e = sized();
+      e.setData(data);
+      expect(e.edges.map((x) => x.id)).toEqual(reference(data));
+    }
+  });
+
+  test("an edge without an id is the same copy each time it is asked for; one with its own id is the data's object", () => {
+    const own = { id: "x", from: "a", to: "b" };
+    const e = sized();
+    e.setData({ nodes: [{ id: "a" }, { id: "b" }], edges: [own, { from: "a", to: "b" }] });
+    const [first, second] = e.edgesOf("a");
+    expect(first).toBe(own);
+    expect(second.id).toBe("a->b#1");
+    expect(e.edgesOf("b")[1]).toBe(second);
+    e.setSelected({ kind: "edge", id: "a->b#1" });
+    const sel = e.selection();
+    expect(sel?.kind === "edge" ? sel.edge : null).toBe(second);
+  });
+});

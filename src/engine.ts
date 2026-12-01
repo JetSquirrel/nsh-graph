@@ -25,7 +25,7 @@ import {
 import { circularLayout, gridLayout, hierarchicalLayout, type LayoutNode, type Positions } from "./layouts";
 import { nativeBackend, type NativeBackend, type NativeGraphPainter } from "./native";
 import { OTHER, SlotAssigner, naturalCompare } from "./palette";
-import { DrawnEdges, emptyEdges } from "./edges";
+import { DrawnEdges, ModelEdges, emptyEdges, emptyModelEdges, madeEdgeId } from "./edges";
 import { pivotLayout } from "./pivot";
 import { ForceSimulation, lcg, phyllotaxis, type SimNode } from "./simulation";
 import type {
@@ -163,7 +163,7 @@ interface PainterSyncState {
 interface StagedModel<N, E> {
   model: Map<string, StagedModelNode<N>>;
   modelNodes: StagedModelNode<N>[];
-  modelEdges: ResolvedEdge<E>[];
+  modelEdges: ModelEdges<E>;
   modelIncidence: Incidence;
   collapsed: Set<string>;
 }
@@ -247,7 +247,7 @@ export class GraphEngine<N = unknown, E = unknown> {
   private model = new Map<string, EngineNode<N>>();
   private modelNodes: EngineNode<N>[] = [];
   /** Every edge of the data with both ends present, its id resolved. */
-  private modelEdges: ResolvedEdge<E>[] = [];
+  private modelEdges: ModelEdges<E> = emptyModelEdges<E>();
   /**
    * Each data node's incident edges (indices into `modelEdges`) by its `modelIndex`, for O(deg) `degree`,
    * `edgesOf` and `neighborsOf`.
@@ -1465,7 +1465,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     let best = -1;
     let bestD = Infinity;
     for (let i = 0; i < this.drawnEdges.length; i++) {
-      const tolerance = Math.max(3, strokeWidth(this.drawnEdges.edge(i).width) / 2) / this.k + s;
+      const tolerance = Math.max(3, strokeWidth(this.drawnEdges.look(i).width) / 2) / this.k + s;
       if (!this.edgeMayTouch(i, p.x - tolerance, p.y - tolerance, p.x + tolerance, p.y + tolerance)) continue;
       const d = edgeDistance(p, this.edgeShape(i));
       if (d <= tolerance && d < bestD) {
@@ -1948,7 +1948,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     const { inc } = this.modelIncidence;
     const seen = new Set<string>();
     for (let [p, end] = this.modelRow(id); p < end; p++) {
-      const e = this.modelEdges[inc[p]];
+      const e = this.modelEdges.get(inc[p]);
       if (e.from === id && e.to !== id) seen.add(e.to);
       else if (e.to === id && e.from !== id) seen.add(e.from);
     }
@@ -1958,7 +1958,7 @@ export class GraphEngine<N = unknown, E = unknown> {
   edgesOf(id: string): ResolvedEdge<E>[] {
     const { inc } = this.modelIncidence;
     const edges: ResolvedEdge<E>[] = [];
-    for (let [p, end] = this.modelRow(id); p < end; p++) edges.push(this.modelEdges[inc[p]]);
+    for (let [p, end] = this.modelRow(id); p < end; p++) edges.push(this.modelEdges.resolved(inc[p]));
     return edges;
   }
 
@@ -2168,6 +2168,9 @@ function nodeBounds(nodes: readonly { x: number; y: number; r: number }[]): Grap
   return x0 - x0 === 0 ? { x0, y0, x1, y1 } : null;
 }
 
+/** An id that looks like one `madeEdgeId` makes: `->`, and at the end `#` and a number. */
+const MADE_ID = /->[^]*#\d+$/;
+
 /**
  * The data's edges with both ends among the `n` staged nodes, each with a unique id (parallel ones are numbered
  * per pair of nodes), and each node's incident edges.
@@ -2176,37 +2179,64 @@ function* resolveEdgesSteps<N, E>(
   edges: readonly GraphEdge<E>[],
   model: ReadonlyMap<string, StagedModelNode<N>>,
   n: number,
-): Generator<void, { modelEdges: ResolvedEdge<E>[]; incidence: Incidence }, void> {
-  const modelEdges: ResolvedEdge<E>[] = [];
-  const ids = new Set<string>();
+): Generator<void, { modelEdges: ModelEdges<E>; incidence: Incidence }, void> {
+  let work = 0;
+  // A made id (`from->to#n`) has exactly one `->` when no node id has one, so two pairs never make the same id;
+  // and an edge's own id can only equal a made one if it looks like one. When neither can happen (as almost
+  // always), only the edges' own ids are checked for repeats, and no made id is made now: they are made when
+  // asked for. Otherwise every id is made and checked, as one set.
+  let ambiguous = false;
+  for (const id of model.keys()) {
+    if ((++work & CHUNK_MASK) === 0) yield;
+    if (id.includes("->")) {
+      ambiguous = true;
+      break;
+    }
+  }
+  if (!ambiguous) {
+    for (const edge of edges) {
+      if ((++work & CHUNK_MASK) === 0) yield;
+      if (edge.id !== undefined && MADE_ID.test(edge.id)) {
+        ambiguous = true;
+        break;
+      }
+    }
+  }
+  const ids = new Set<string>(); // every id when ambiguous; else only the edges' own
+  const kept: GraphEdge<E>[] = [];
+  const nth = new Uint32Array(edges.length);
+  const renamed = new Map<number, string>();
   const pairCount = new Map<number, number>();
   let ends = new Uint32Array(edges.length * 2);
-  let work = 0;
   for (const edge of edges) {
     if ((++work & CHUNK_MASK) === 0) yield;
     const from = model.get(edge.from);
     const to = model.get(edge.to);
     if (!from || !to) continue;
+    const k = kept.length;
     const pair = pairKey(from.index, to.index, n);
-    const nth = pairCount.get(pair) ?? 0;
-    pairCount.set(pair, nth + 1);
-    let id = edge.id ?? `${edge.from}->${edge.to}#${nth}`;
-    if (ids.has(id)) {
-      const base = id;
-      let suffix = modelEdges.length;
-      do {
-        id = `${base}~${suffix++}`;
-      } while (ids.has(id));
+    const count = pairCount.get(pair) ?? 0;
+    pairCount.set(pair, count + 1);
+    nth[k] = count;
+    if (ambiguous || edge.id !== undefined) {
+      const base = edge.id ?? madeEdgeId(edge.from, edge.to, count);
+      let id = base;
+      if (ids.has(id)) {
+        let suffix = k;
+        do {
+          id = `${base}~${suffix++}`;
+        } while (ids.has(id));
+        renamed.set(k, id);
+      }
+      ids.add(id);
     }
-    ids.add(id);
-    const resolved: ResolvedEdge<E> = edge.id === id ? (edge as ResolvedEdge<E>) : { ...edge, id };
-    ends[2 * modelEdges.length] = from.index;
-    ends[2 * modelEdges.length + 1] = to.index;
-    modelEdges.push(resolved);
+    ends[2 * k] = from.index;
+    ends[2 * k + 1] = to.index;
+    kept.push(edge);
   }
-  if (ends.length > modelEdges.length * 2) ends = ends.slice(0, modelEdges.length * 2);
+  if (ends.length > kept.length * 2) ends = ends.slice(0, kept.length * 2);
   const incidence = yield* incidenceSteps(n, ends, CHUNK_MASK);
-  return { modelEdges, incidence };
+  return { modelEdges: new ModelEdges<E>(kept, nth.slice(0, kept.length), renamed), incidence };
 }
 
 function newEngineNode<N>(id: string, node: GraphNode<N>): EngineNode<N> {

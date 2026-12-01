@@ -128,7 +128,7 @@ for (const [name, rust, async] of [["", true, true], [" ts async", false, true],
 
 // The peak during a load, which is what has to fit: take `mb` first, then load (Rust backend). The largest `mb`
 // that still loads is the headroom at the peak.
-for (const mb of [128, 136, 144, 152, 160, 168, 172, 176, 180, 184]) {
+for (const mb of [144, 160, 168, 176, 180, 184, 188, 192, 196]) {
   test(`memory: peak, load after ${mb} MB`, async () => {
     for (let i = 0; i < mb; i++) keep.push(new Float64Array(131072));
     const data = grid(SIDE);

@@ -230,7 +230,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   if (selEdge >= 0) states[selEdge] = 2;
   const state = (i: number) => states[i] as 0 | 1 | 2;
   const arrowLen = (w: number) => Math.max(7, w * 3.2);
-  const edgeWidth = (i: number) => Math.max(strokeWidth(edges.edge(i).width), 0.75 * px);
+  const edgeWidth = (i: number) => Math.max(strokeWidth(edges.look(i).width), 0.75 * px);
 
   const tracePath = (s: EdgeShape, i: number) => {
     let bx = s.b.x;
@@ -352,7 +352,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     cx.globalAlpha = pass === 0 ? DIM : 1;
     for (const i of customs) {
       if (states[i] !== pass || !edgeVisible(i)) continue;
-      const e = edges.edge(i);
+      const e = edges.look(i);
       const len = arrowLen(edgeWidth(i));
       cx.beginPath();
       traceLine(i, len * 0.7);
@@ -691,7 +691,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     // Highlighted edges first, so theirs win the space.
     const candidates: number[] = [];
     for (let i = 0; i < edges.length; i++) {
-      if (!edges.edge(i).caption || state(i) === 0) continue;
+      if (!edges.look(i).caption || state(i) === 0) continue;
       if (options.edgeLabels || edges.isBundle(i)) candidates.push(i);
     }
     candidates.sort((a, b) => state(b) - state(a) || a - b);
@@ -701,7 +701,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       if (!edgeVisible(i)) continue;
       const s = shape(i);
       const p = engine.graphToScreen(s.mid.x, s.mid.y);
-      const text = truncate(edges.edge(i).caption!, 24);
+      const text = truncate(edges.look(i).caption!, 24);
       const w = measure(cx, font, text) + 4;
       // Only when the edge is long enough on screen to carry it.
       const span = Math.hypot(s.b.x - s.a.x, s.b.y - s.a.y) * k;

@@ -3,7 +3,7 @@
  * draw-graph projection. Pure TypeScript, no NSH imports.
  */
 import { strokeWidth, type Pt } from "./geometry";
-import { DrawnEdges, type GroupEdge } from "./edges";
+import { DrawnEdges, type GroupEdge, type ModelEdges } from "./edges";
 import type { EngineNode } from "./engine";
 import type { GraphNode, ResolvedEdge } from "./types";
 
@@ -165,7 +165,7 @@ export interface StagedProjection<N, E> {
 export interface ProjectInput<N, E> {
   model: Map<string, StagedModelNode<N>>;
   modelNodes: StagedModelNode<N>[];
-  modelEdges: ResolvedEdge<E>[];
+  modelEdges: ModelEdges<E>;
   collapsed: ReadonlySet<string>;
   existingSupers: ReadonlyMap<string, EngineNode<N>>;
   existingAnchors: ReadonlyMap<string, Pt>;
@@ -370,7 +370,7 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
   let m = 0;
   for (let k = 0; k < modelEdges.length; k++) {
     if ((++work & chunkMask) === 0) yield;
-    const edge = modelEdges[k];
+    const edge = modelEdges.get(k);
     const si = slotIndex(edge.from);
     const ti = slotIndex(edge.to);
     const touchesGroup = drawn[si].superOf !== null || drawn[ti].superOf !== null;
@@ -379,11 +379,11 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
       const key = `${si},${ti}`;
       const into = merged.get(key);
       if (into !== undefined) {
-        groupEdges.get(into)!.members.push(edge);
+        groupEdges.get(into)!.members.push(modelEdges.resolved(k));
         continue;
       }
       merged.set(key, m);
-      groupEdges.set(m, { members: [edge], made: null });
+      groupEdges.set(m, { members: [modelEdges.resolved(k)], made: null });
     }
     source[m] = si;
     target[m] = ti;
@@ -433,7 +433,7 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
   const customEdges: number[] = [];
   for (let i = 0; i < m; i++) {
     if ((++work & chunkMask) === 0) yield;
-    const e = edges.edge(i);
+    const e = edges.look(i);
     if (e.color || strokeWidth(e.width) !== 1.5) customEdges.push(i);
     if (source[i] === target[i]) continue;
     const count = pairCount.get(pairs[i])!;
