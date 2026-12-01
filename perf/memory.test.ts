@@ -8,6 +8,7 @@
  */
 import { test } from "nsh/test";
 import * as native from "nsh-graph/native";
+import { emptyEdges } from "../src/edges";
 import { GraphEngine } from "../src/engine";
 import { setNativeBackend, type NativeBackend } from "../src/native";
 import type { GraphData } from "../src/types";
@@ -81,15 +82,12 @@ test("memory: data, nodes only", async () => {
 
 // Attribution: load the graph, drop one structure, and see how much headroom comes back.
 const DROPS: Record<string, (e: Record<string, unknown>) => void> = {
-  edges: (e) => { e.edges = []; },
-  edgeById: (e) => { e.edgeById = new Map(); },
-  drawnIncident: (e) => { e.drawnIncident = []; },
+  drawnEdges: (e) => { e.drawnEdges = emptyEdges(); },
   modelEdges: (e) => { e.modelEdges = []; },
-  modelIncident: (e) => { e.modelIncident = new Map(); },
-  modelDegree: (e) => { e.modelDegree = new Map(); },
-  simLinks: (e) => { (e.sim as Record<string, unknown>).links = []; },
+  modelIncidence: (e) => { e.modelIncidence = { incStart: new Uint32Array(1), inc: new Uint32Array(0) }; },
+  simEnds: (e) => { (e.sim as Record<string, unknown>).ends = new Uint32Array(0); },
   shapes: (e) => { e.shapes = []; e.shapeStamp = []; },
-  neighbors: (e) => { for (const n of e.nodes as { neighbors: unknown }[]) n.neighbors = null; },
+  adjacency: (e) => { e.adj = { nbrStart: new Uint32Array(1), nbr: new Uint32Array(0), incStart: new Uint32Array(1), inc: new Uint32Array(0) }; },
 };
 for (const name of Object.keys(DROPS)) {
   test(`memory: drop ${name}`, async () => {
@@ -106,32 +104,41 @@ for (const name of Object.keys(DROPS)) {
   }, 300_000);
 }
 
-test("memory: load, then drop everything", async () => {
-  {
+/**
+ * Loads the graph and returns without keeping anything. In a function of its own: a block's `const`s in an async
+ * function stay alive across its later `await`s, so dropping the engine at the end of a block keeps it.
+ */
+async function loadAndForget(rust: boolean, async: boolean) {
+  const data = grid(SIDE);
+  setNativeBackend(rust ? (native as unknown as NativeBackend) : null);
+  const e = new GraphEngine({ layout: "force", reduceMotion: true });
+  setNativeBackend(null);
+  e.setSize(1280, 800);
+  if (async) await e.setDataAsync(data);
+  else e.setData(data);
+}
+
+for (const [name, rust, async] of [["", true, true], [" ts async", false, true], [" ts sync", false, false]] as const) {
+  test(`memory: load${name}, then drop everything`, async () => {
+    await loadAndForget(rust, async);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 10));
+    await headroom(`dropped${name ? "-" + name.trim().replace(" ", "-") : "-all"}`);
+  }, 300_000);
+}
+
+// The peak during a load, which is what has to fit: take `mb` first, then load (Rust backend). The largest `mb`
+// that still loads is the headroom at the peak.
+for (const mb of [144, 160, 168, 176, 180, 184, 188, 192, 196]) {
+  test(`memory: peak, load after ${mb} MB`, async () => {
+    for (let i = 0; i < mb; i++) keep.push(new Float64Array(131072));
     const data = grid(SIDE);
     setNativeBackend(native as unknown as NativeBackend);
     const e = new GraphEngine({ layout: "force", reduceMotion: true });
     setNativeBackend(null);
     e.setSize(1280, 800);
     await e.setDataAsync(data);
-  }
-  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 10));
-  await headroom("dropped-all");
-}, 300_000);
-
-for (const [name, rust, async] of [["ts async", false, true], ["ts sync", false, false]] as const) {
-  test(`memory: load ${name}, then drop everything`, async () => {
-    {
-      const data = grid(SIDE);
-      setNativeBackend(rust ? (native as unknown as NativeBackend) : null);
-      const e = new GraphEngine({ layout: "force", reduceMotion: true });
-      setNativeBackend(null);
-      e.setSize(1280, 800);
-      if (async) await e.setDataAsync(data);
-      else e.setData(data);
-    }
-    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 10));
-    await headroom(`dropped-${name}`);
+    keep.push(e, data);
+    console.log(`PEAK loaded after ${mb} MB`);
   }, 300_000);
 }
 

@@ -32,21 +32,28 @@ export function* pivotLayout(
   // Pivots, picked max-min: each next one is the node farthest from those picked so far. The first is the
   // busiest node. Fewer pivots on big graphs: the products below grow with their square.
   const k = Math.min(n, n > 10_000 ? 16 : n > 1000 ? 24 : 32);
-  const dist = new Float64Array(k * n); // dist[p * n + i]: from pivot p to node i
+  // c[i * k + p]: from pivot p to node i, then squared and centered in place (one n × k matrix, not two).
+  const c = new Float64Array(n * k);
   const nearest = new Float64Array(n).fill(Infinity);
   const queue = new Int32Array(n);
   let pivot = 0;
   for (let i = 1; i < n; i++) if (start[i + 1] - start[i] > start[pivot + 1] - start[pivot]) pivot = i;
   for (let p = 0; p < k; p++) {
-    pivot = bfs(n, start, adj, pivot, dist, p * n, queue, nearest);
+    pivot = bfs(n, start, adj, pivot, c, p, k, queue, nearest);
     yield;
   }
 
   // Squared distances, double centered: c[i][p] = -1/2 (d² - row mean - column mean + grand mean).
-  const c = new Float64Array(n * k); // c[i * k + p]
   const colMean = new Float64Array(k);
   const rowMean = new Float64Array(n);
-  const grand = squares(n, k, dist, c, rowMean, colMean);
+  // A column at a time, adding up in the same order as one pass would.
+  let total = 0;
+  for (let p = 0; p < k; p++) {
+    total += squareColumn(p, n, k, c, rowMean, colMean);
+    yield;
+  }
+  for (let i = 0; i < n; i++) rowMean[i] /= k;
+  const grand = total / (n * k);
   yield;
   for (let i = 0; i < n; i += ROWS) {
     center(Math.min(n, i + ROWS), i, k, c, rowMean, colMean, grand);
@@ -69,7 +76,7 @@ export function* pivotLayout(
     project(i, Math.min(n, i + ROWS), k, c, v1, v2, out);
     yield;
   }
-  finish(n, ends, linkDistance, random, out);
+  yield* finishSteps(n, ends, linkDistance, random, out);
 }
 
 /** The links as compressed rows: node v's neighbors are adj[start[v] .. start[v + 1]). Loops are left out. */
@@ -98,29 +105,29 @@ function adjacency(n: number, ends: ArrayLike<number>) {
 }
 
 /**
- * Breadth-first distances from `pivot` into dist[row ..]; nodes it cannot reach (other components) get a little
- * more than the farthest it can, so they start apart. Updates `nearest` (each node's distance to the closest
- * pivot so far) and returns the next pivot: the node farthest from all of them.
+ * Breadth-first distances from `pivot` into column `col` of dist (node i's at `dist[i * k + col]`); nodes it cannot
+ * reach (other components) get a little more than the farthest it can, so they start apart. Updates `nearest`
+ * (each node's distance to the closest pivot so far) and returns the next pivot: the node farthest from all of them.
  */
 function bfs(
   n: number, start: Int32Array, adj: Int32Array, pivot: number,
-  dist: Float64Array, row: number, queue: Int32Array, nearest: Float64Array,
+  dist: Float64Array, col: number, k: number, queue: Int32Array, nearest: Float64Array,
 ): number {
   var i, v, w, e, e1, d;
-  for (i = 0; i < n; i++) dist[row + i] = -1;
-  dist[row + pivot] = 0;
+  for (i = 0; i < n; i++) dist[i * k + col] = -1;
+  dist[pivot * k + col] = 0;
   var head = 0;
   var tail = 0;
   var far = 0;
   queue[tail++] = pivot;
   while (head < tail) {
     v = queue[head++];
-    d = dist[row + v] + 1;
+    d = dist[v * k + col] + 1;
     e1 = start[v + 1];
     for (e = start[v]; e < e1; e++) {
       w = adj[e];
-      if (dist[row + w] >= 0) continue;
-      dist[row + w] = d;
+      if (dist[w * k + col] >= 0) continue;
+      dist[w * k + col] = d;
       if (d > far) far = d;
       queue[tail++] = w;
     }
@@ -128,8 +135,8 @@ function bfs(
   var next = pivot;
   var best = -1;
   for (i = 0; i < n; i++) {
-    d = dist[row + i];
-    if (d < 0) dist[row + i] = d = far + 1;
+    d = dist[i * k + col];
+    if (d < 0) dist[i * k + col] = d = far + 1;
     if (d < nearest[i]) nearest[i] = d;
     if (nearest[i] > best) {
       best = nearest[i];
@@ -139,25 +146,22 @@ function bfs(
   return next;
 }
 
-/** Squared distances into c (row per node), with their row, column and grand means. */
-function squares(n: number, k: number, dist: Float64Array, c: Float64Array, rowMean: Float64Array, colMean: Float64Array): number {
-  var p, i, d, sum, row;
-  var grand = 0;
-  for (p = 0; p < k; p++) {
-    sum = 0;
-    row = p * n;
-    for (i = 0; i < n; i++) {
-      d = dist[row + i];
-      d *= d;
-      c[i * k + p] = d;
-      sum += d;
-      rowMean[i] += d;
-    }
-    colMean[p] = sum / n;
-    grand += sum;
+/**
+ * Squares column p of the distances in c (row per node) in place, adds it to the row sums, sets its column mean,
+ * and returns its sum.
+ */
+function squareColumn(p: number, n: number, k: number, c: Float64Array, rowMean: Float64Array, colMean: Float64Array): number {
+  var i, d;
+  var sum = 0;
+  for (i = 0; i < n; i++) {
+    d = c[i * k + p];
+    d *= d;
+    c[i * k + p] = d;
+    sum += d;
+    rowMean[i] += d;
   }
-  for (i = 0; i < n; i++) rowMean[i] /= k;
-  return grand / (n * k);
+  colMean[p] = sum / n;
+  return sum;
 }
 
 function center(i1: number, i0: number, k: number, c: Float64Array, rowMean: Float64Array, colMean: Float64Array, grand: number) {
@@ -232,32 +236,67 @@ function project(i0: number, i1: number, k: number, c: Float64Array, v1: Float64
 
 /**
  * Centers the layout, scales it so the mean edge is `linkDistance` long, and adds a little jitter, so nodes the
- * pivots cannot tell apart (the leaves of a star) do not start on top of each other.
+ * pivots cannot tell apart (the leaves of a star) do not start on top of each other. In slices of `ROWS` nodes or
+ * edges, which add up in the same order as one pass would.
  */
-function finish(n: number, ends: ArrayLike<number>, linkDistance: number, random: () => number, out: Float64Array) {
-  var i, a, b;
-  var cx = 0;
-  var cy = 0;
-  for (i = 0; i < n; i++) {
+function* finishSteps(
+  n: number, ends: ArrayLike<number>, linkDistance: number, random: () => number, out: Float64Array,
+): Generator<void, void, void> {
+  const sums = new Float64Array(3); // x, y; then the edges' total length
+  for (let i = 0; i < n; i += ROWS) {
+    sumPositions(i, Math.min(n, i + ROWS), out, sums);
+    yield;
+  }
+  const cx = sums[0] / n;
+  const cy = sums[1] / n;
+  const m = ends.length >> 1;
+  let counted = 0;
+  for (let i = 0; i < m; i += ROWS) {
+    counted += sumEdges(i, Math.min(m, i + ROWS), ends, out, sums);
+    yield;
+  }
+  const mean = counted > 0 ? sums[2] / counted : 0;
+  const scale = mean > 1e-9 ? linkDistance / mean : 1;
+  for (let i = 0; i < n; i += ROWS) {
+    jitter(i, Math.min(n, i + ROWS), cx, cy, scale, linkDistance, random, out);
+    yield;
+  }
+}
+
+function sumPositions(i0: number, i1: number, out: Float64Array, sums: Float64Array) {
+  var i;
+  var cx = sums[0];
+  var cy = sums[1];
+  for (i = i0; i < i1; i++) {
     cx += out[2 * i];
     cy += out[2 * i + 1];
   }
-  cx /= n;
-  cy /= n;
-  var m = ends.length >> 1;
-  var total = 0;
+  sums[0] = cx;
+  sums[1] = cy;
+}
+
+/** Adds the lengths of edges i0..i1 (loops left out) to sums[2], and returns how many it added. */
+function sumEdges(i0: number, i1: number, ends: ArrayLike<number>, out: Float64Array, sums: Float64Array): number {
+  var i, a, b;
+  var total = sums[2];
   var counted = 0;
-  for (i = 0; i < m; i++) {
+  for (i = i0; i < i1; i++) {
     a = ends[2 * i];
     b = ends[2 * i + 1];
     if (a === b) continue;
     total += Math.hypot(out[2 * a] - out[2 * b], out[2 * a + 1] - out[2 * b + 1]);
     counted++;
   }
-  var mean = counted > 0 ? total / counted : 0;
-  var scale = mean > 1e-9 ? linkDistance / mean : 1;
-  var angle, r;
-  for (i = 0; i < n; i++) {
+  sums[2] = total;
+  return counted;
+}
+
+function jitter(
+  i0: number, i1: number, cx: number, cy: number, scale: number, linkDistance: number, random: () => number,
+  out: Float64Array,
+) {
+  var i, angle, r;
+  for (i = i0; i < i1; i++) {
     angle = random() * Math.PI * 2;
     r = linkDistance * 0.15 * random();
     out[2 * i] = (out[2 * i] - cx) * scale + Math.cos(angle) * r;

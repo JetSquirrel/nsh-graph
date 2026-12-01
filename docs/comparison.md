@@ -131,36 +131,46 @@ NSH doesn't wait 10 s. It stops any single call into JS that runs past **2 s**, 
 - **Step:** the worst of the first five layout steps, which are the hottest.
 - **Frame:** one frame drawn at fit zoom into a 1280 × 800 canvas.
 
-The machine is the same Windows Server VM, with no throttling. Each size was measured once.
+The machine is the same Windows Server VM, with no throttling. Each size was measured once, each backend in a
+run of its own (`nsh test perf/sizes.test.ts --filter "Rust backend"`). These numbers are from December 2026,
+after the memory work under [Memory per item](#memory-per-item). The VM ran slower that day than for the
+earlier tables: grids that work didn't touch took up to twice as long to load as they had in November.
 
 | Grid | Nodes + links | TS load (total) | TS step | TS frame | Rust load (total) | Rust step | Rust frame |
 |---|---|---|---|---|---|---|---|
-| 20 × 20 | 1,160 | 80 ms (80 ms) | 14 ms | 12 ms | 55 ms (57 ms) | 2 ms | 2 ms |
-| 30 × 30 | 2,640 | 112 ms (112 ms) | 28 ms | 13 ms | 89 ms (91 ms) | 2 ms | 3 ms |
-| 44 × 44 | 5,720 | 143 ms (184 ms) | 57 ms | 15 ms | 89 ms (138 ms) | 5 ms | 5 ms |
-| 66 × 66 | 12,936 | 53 ms (175 ms) | 141 ms | 32 ms | 71 ms (261 ms) | 11 ms | 16 ms |
-| 99 × 99 | 29,205 | 87 ms (480 ms) | 329 ms | 76 ms | 97 ms (556 ms) | 20 ms | 39 ms |
-| 121 × 121 | 43,681 | 65 ms (686 ms) | 577 ms | 112 ms | 100 ms (805 ms) | 33 ms | 55 ms |
-| 147 × 147 | 64,533 | 96 ms (1.1 s) | 785 ms | 162 ms | 117 ms (1.2 s) | 52 ms | 81 ms |
-| 180 × 180 | 96,840 | 123 ms (1.7 s) | 1,277 ms | 249 ms | 141 ms (1.9 s) | 83 ms | 125 ms |
-| 220 × 220 | 144,760 | **out of memory** | | | 211 ms (2.7 s) | 121 ms | 182 ms |
-| 269 × 269 | 216,545 | | | | **out of memory** | | |
+| 20 × 20 | 1,160 | 82 ms (191 ms) | 18 ms | 4 ms | 54 ms (105 ms) | 2 ms | 3 ms |
+| 30 × 30 | 2,640 | 128 ms (270 ms) | 24 ms | 8 ms | 89 ms (178 ms) | 2 ms | 4 ms |
+| 44 × 44 | 5,720 | 149 ms (363 ms) | 52 ms | 14 ms | 93 ms (271 ms) | 4 ms | 10 ms |
+| 66 × 66 | 12,936 | 92 ms (556 ms) | 153 ms | 34 ms | 94 ms (569 ms) | 6 ms | 24 ms |
+| 99 × 99 | 29,205 | 113 ms (1.5 s) | 340 ms | 82 ms | 145 ms (1.3 s) | 13 ms | 53 ms |
+| 121 × 121 | 43,681 | 141 ms (1.6 s) | 498 ms | 126 ms | 143 ms (1.5 s) | 20 ms | 98 ms |
+| 147 × 147 | 64,533 | 210 ms (2.3 s) | 800 ms | 199 ms | 166 ms (2.2 s) | 31 ms | 121 ms |
+| 180 × 180 | 96,840 | 293 ms (3.6 s) | 1,289 ms | 286 ms | 236 ms (3.3 s) | 45 ms | 191 ms |
+| 220 × 220 | 144,760 | 498 ms (5.7 s) | **1,855 ms** | | 354 ms (4.7 s) | 65 ms | 266 ms |
+| 268 × 268 | 214,936 | | | | 585 ms (8.0 s) | 112 ms | 515 ms |
+| 328 × 328 | 322,096 | | | | 673 ms (11.4 s) | 166 ms | 655 ms |
+| 400 × 400 | 479,200 | | | | **out of memory** | | |
 
-The smallest grids finish within their first slice, so their "load" equals the total. In an app, `GraphView`
-loads graphs of up to 20,000 nodes + links in one call, as before, and slices only larger ones.
+In an app, `GraphView` loads graphs of up to 20,000 nodes + links in one call, and slices only larger ones.
 
 What it shows:
 
-- **The Rust backend draws up to 144,760 nodes + links, and TypeScript up to 96,840.** Both stop on memory, not
-  time. Loading in slices keeps the app answering, with no pause over 211 ms, and the next size up runs out of
-  NSH's 256 MB heap. The TypeScript layout keeps its own per-node state in JS, so it runs out one size earlier.
-  Before loading was sliced, both stopped at 96,840, because the load ran past 2 s in one call.
-- **Memory is the next limit.** Each node and edge costs several JS objects: the view's node, a set of its
-  neighbors, the edge with its resolved id, and keys for numbering parallel edges. Leaner storage (typed arrays
-  for neighbors and edge ends, numeric pair keys) would let larger graphs fit.
+- **The Rust backend draws up to 322,096 nodes + links, and TypeScript up to 96,840.** The Rust backend stops on
+  memory: 479,200 runs out of NSH's 256 MB heap. TypeScript now stops on time: at 220 × 220 a layout step takes
+  1,855 ms, past the 1.8 s the bench allows itself under NSH's 2 s. Loading in slices keeps the app answering,
+  but the longest pause grows with the graph, to 585–673 ms at 268 × 268 and 328 × 328 in this run (at
+  268 × 268 it was 743 ms before pivot MDS and the map of nodes by id were sliced too; runs vary by about 100 ms).
+  That pause is the commit, which swaps the new graph in at once: handing it to the layout, the first layout
+  ticks before the first frame, and fitting the view. Before loading was sliced, both stopped at 96,840, because
+  the load ran past 2 s in one call. Before the memory work, the Rust backend stopped at 144,760 and TypeScript
+  at 96,840, both on memory.
+- **Memory is still the limit.** Each node still costs a few JS objects (the view's node, entries in the maps
+  by id). Edges cost little beyond the data: they are typed arrays, and an id made for an edge without one is
+  made when asked for. See [Memory per item](#memory-per-item).
 - **Drawing it isn't the same as moving it.** With TypeScript, a step plus a frame stays under 100 ms (10 frames
-  a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 121 × 121 (43,681).
-- **Next to the browser libraries.** In his list, 144,760 sits next to vis-network (140K), ahead of Alchemy
+  a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 99 × 99 (29,205) in this run;
+  121 × 121 (43,681) took 95–118 ms across runs, right at the line.
+- **Next to the browser libraries.** In his list, 322,096 is ahead of vis-network (140K), Alchemy
   (60K), ECharts (44K), Cytoscape.js and G6 (5.7K). It is behind the WebGL and GPU renderers (sigma.js,
   cosmos.gl, echarts-gl, VivaGraphJS: 480K+, never froze). The rules differ, though: NSH allows 2 s rather than
   10 s and caps memory, and Chrome there was throttled 4×. So treat this as the same order of magnitude, not a
@@ -204,12 +214,37 @@ vary with the window, and the headless numbers above are the ones to compare.
 
 ### Memory per item
 
-`perf/memory.test.ts` measures what a stage holds: it allocates 1 MB blocks until NSH stops it. On the 180 × 180
-grid (96,840 nodes + links), the data costs about 165 bytes per item, and the engine adds about 1,400 bytes per
-item: about 1 KB per node and 1.6 KB per link. Dropping the engine doesn't give its memory back during the run,
-because QuickJS collects cycles only when the app is idle. So the peak during a load is what counts against the
-256 MB cap. To fit 479,200 nodes + links, items need to cost about 350 bytes: typed arrays instead of an object
-per node and link, and no reference cycles.
+`perf/memory.test.ts` measures what a stage holds: it allocates 1 MB blocks until NSH stops it, so it reads in
+steps of 2 to 4 MB. On the 180 × 180 grid (96,840 nodes + links), the data costs about 170 bytes per item. The
+engine costs about 345, after four changes that replaced objects per node or edge with typed arrays, or made
+them only when asked for:
+
+| | Engine | Per item |
+|---|---|---|
+| Before | 136 MB | 1,470 bytes |
+| The drawn graph's neighbors and incident edges in typed arrays (`Adjacency` in `src/groups.ts`), not a `Set` and an array per node | 104 MB | 1,130 bytes |
+| The data's incident edges and degrees in typed arrays too (`Incidence`), not two maps by id, and the links the layout gets as their ends, not an object each | 72 MB | 780 bytes |
+| The drawn edges as columns (`DrawnEdges` in `src/edges.ts`): typed arrays for their ends, curve and loop number, and the data's edge by index, not an object and an entry in a map by id per edge | 44 MB | 475 bytes |
+| The data's edges kept as given (`ModelEdges`): an id for an edge without one (`from->to#n`), and the copy that carries it, made when asked for, not for every edge as it loads | 32 MB | 345 bytes |
+
+`engine.edges` still gives the drawn edges as objects, made when first asked for; the engine and the renderer read
+the columns, and draw from the data's edges as given. The map from edge ids is made when something first looks an
+edge up by id (selecting one). A load checks made ids against each other only when a node's id has `->` in it, or
+an edge's own id looks like a made one; otherwise no two can be the same, and it makes none.
+
+A load needs more than the graph it ends with, and that peak is what has to fit under the cap. It comes while the
+first layout is placed from graph distances (pivot MDS). At 180 × 180 it is now about 66 MB with the data, against
+48 MB once loaded: a load still succeeds after 184 MB of other allocations, not after 188. It was about 123 MB
+before this work, then about 106 MB once pivot MDS squared and centered its distances in place (one matrix
+instead of two) and what reading the edges needs only while it works was gone before the layout started, then
+about 82 MB with the edges as columns. Together, these changes let the Rust backend go from 144,760 nodes +
+links to 322,096.
+
+A graph that is dropped gives its memory back at once: none of this holds a reference cycle that would wait for
+QuickJS's cycle collector. To load 479,200 nodes + links, the peak has to stay under about 550 bytes per item,
+data included; it is about 715 now, so 479,200 would need about 330 MB. What is left is mostly objects per node:
+the view's node, the staged copies of each node that a load builds before it swaps the graph in, and entries in
+the maps by id.
 
 The gallery (`nsh run example/Gallery.tsx`) also redoes VivaGraphJS's examples
 ([hello, groups, light, big, 3d, dynamic](https://github.com/anvaka/VivaGraphJS/tree/master/examples)) with

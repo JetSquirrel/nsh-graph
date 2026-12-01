@@ -1,6 +1,7 @@
 // Collapsing groups (communities) into super nodes.
 import { describe, expect, test } from "nsh/test";
 import { GraphEngine, type EngineEvent } from "../src/engine";
+import { adjacencySteps, superId } from "../src/groups";
 import { OTHER, PALETTE_LIGHT } from "../src/palette";
 import { renderGraph, type Ctx2D, type RenderTheme } from "../src/render";
 import type { GraphData } from "../src/types";
@@ -279,5 +280,222 @@ describe("groups", () => {
       settle(e);
       for (const n of e.nodes) expect(Number.isFinite(n.x) && Number.isFinite(n.y)).toBe(true);
     }
+  });
+});
+
+describe("adjacency", () => {
+  const rows = (start: Uint32Array, items: Uint32Array) =>
+    Array.from({ length: start.length - 1 }, (_, i) => Array.from(items.subarray(start[i], start[i + 1])));
+  const build = (n: number, edges: { source: number; target: number }[], chunkMask = 1023) => {
+    const g = adjacencySteps(n, Uint32Array.from(edges.flatMap((e) => [e.source, e.target])), chunkMask);
+    for (;;) {
+      const r = g.next();
+      if (r.done) return r.value;
+    }
+  };
+
+  test("neighbors are distinct, without the node itself; incident edges list a loop once; both in edge order", () => {
+    // 0–1 twice (parallel, once each way), a loop on 1, 2–0, and 3 alone.
+    const edges = [
+      { source: 0, target: 1 },
+      { source: 1, target: 0 },
+      { source: 1, target: 1 },
+      { source: 2, target: 0 },
+    ];
+    const a = build(4, edges);
+    expect(rows(a.nbrStart, a.nbr)).toEqual([[1, 2], [0], [0], []]);
+    expect(rows(a.incStart, a.inc)).toEqual([[0, 1, 3], [0, 1, 2], [3], []]);
+    expect(a.nbr.length).toBe(4); // trimmed to the distinct neighbors
+  });
+
+  test("built in slices, the result is the same", () => {
+    const edges = Array.from({ length: 500 }, (_, k) => ({ source: k % 97, target: (k * 7 + 3) % 97 }));
+    const whole = build(97, edges);
+    const sliced = build(97, edges, 3);
+    expect(Array.from(sliced.nbr)).toEqual(Array.from(whole.nbr));
+    expect(Array.from(sliced.inc)).toEqual(Array.from(whole.inc));
+  });
+
+  test("no nodes, no edges", () => {
+    const a = build(0, []);
+    expect(Array.from(a.nbrStart)).toEqual([0]);
+    expect(a.nbr.length + a.inc.length).toBe(0);
+  });
+
+  test("a collapsed group's focus is its super node's neighbors and its bundled edges", () => {
+    const e = sized();
+    e.setData(communities());
+    e.toggleGroup("g");
+    e.setSelected({ kind: "group", id: "g" });
+    const f = e.focus()!;
+    expect([...f.nodes].map((i) => e.nodes[i].id).sort()).toEqual(["b1", "x", superId("g")].sort());
+    // a1→x and a2→x bundle into one, x→a3 stays itself, and a1→b1; edges inside the group are gone.
+    expect([...f.edges].map((i) => e.edges[i].bundle?.length ?? 0).sort()).toEqual([1, 1, 2]);
+  });
+});
+
+describe("the data's incidence", () => {
+  const data = (): GraphData => ({
+    nodes: [{ id: "a", group: "g" }, { id: "b", group: "g" }, { id: "c" }, { id: "d" }],
+    edges: [
+      { from: "a", to: "b" },
+      { from: "b", to: "a" },
+      { from: "a", to: "b" },
+      { from: "c", to: "c" },
+      { from: "a", to: "nowhere" },
+      { id: "x", from: "c", to: "a" },
+      { id: "x", from: "a", to: "c" },
+    ],
+  });
+
+  test("parallel edges are numbered per pair in data order; a loop counts once; missing ends are left out", () => {
+    const e = sized();
+    e.setData(data());
+    expect(e.edgesOf("a").map((ed) => ed.id)).toEqual(["a->b#0", "b->a#1", "a->b#2", "x", "x~5"]);
+    expect(e.degree("a")).toBe(5);
+    expect(e.degree("c")).toBe(3);
+    expect(e.edgesOf("c").map((ed) => ed.id)).toEqual(["c->c#0", "x", "x~5"]);
+    expect(e.neighborsOf("a").map((n) => n.id)).toEqual(["b", "c"]);
+    expect(e.neighborsOf("c").map((n) => n.id)).toEqual(["a"]);
+    expect(e.degree("d")).toBe(0);
+    expect(e.edgesOf("d")).toEqual([]);
+    expect(e.degree("nowhere")).toBe(0);
+    expect(e.neighborsOf("nowhere")).toEqual([]);
+  });
+
+  test("collapsing changes nothing; a super node's id has no edges in the data", () => {
+    const e = sized();
+    e.setData(data());
+    e.toggleGroup("g");
+    expect(e.degree("a")).toBe(5);
+    expect(e.neighborsOf("b").map((n) => n.id)).toEqual(["a"]);
+    expect(e.degree(superId("g"))).toBe(0);
+    expect(e.edgesOf(superId("g"))).toEqual([]);
+  });
+
+  test("new data in another order: each node's edges follow it", () => {
+    const e = sized();
+    e.setData(data());
+    const d = data();
+    d.nodes.reverse();
+    d.edges.push({ from: "d", to: "b" });
+    e.setData(d);
+    expect(e.degree("a")).toBe(5);
+    expect(e.degree("d")).toBe(1);
+    expect(e.neighborsOf("b").map((n) => n.id)).toEqual(["a", "d"]);
+    expect(e.edgesOf("d").map((ed) => ed.id)).toEqual(["d->b#0"]);
+  });
+});
+
+describe("drawn edges as columns", () => {
+  test("a bundle is its made-up edge; a single edge to a super node is the data's own; ids find either", () => {
+    const e = sized();
+    e.setData(communities());
+    e.toggleGroup("g");
+    const d = e.drawnEdges;
+    const bundles = d.bundles();
+    expect(bundles.length).toBe(1);
+    const b = bundles[0];
+    expect(d.isBundle(b)).toBe(true);
+    expect(d.bundle(b)!.map((x) => x.id)).toEqual(["e4", "e5"]);
+    expect(d.edge(b).caption).toBe("×2");
+    expect(d.indexOf(d.id(b))).toBe(b);
+    const single = d.indexOf("e6");
+    expect(single).toBeGreaterThanOrEqual(0);
+    expect(d.isBundle(single)).toBe(false);
+    expect(d.bundle(single)!.map((x) => x.id)).toEqual(["e6"]);
+    expect(d.edge(single).id).toBe("e6");
+    const plain = d.indexOf("e8");
+    expect(d.bundle(plain)).toBe(null);
+    expect(d.indexOf("e1")).toBe(-1); // inside the collapsed group
+    expect(e.edgeIndex(d.id(b))).toBe(b);
+  });
+
+  test("engine.edges gives the same edges as objects, made once until the edges change", () => {
+    const e = sized();
+    e.setData(communities());
+    e.toggleGroup("g");
+    const objects = e.edges;
+    expect(e.edges).toBe(objects);
+    const d = e.drawnEdges;
+    expect(objects.length).toBe(d.length);
+    objects.forEach((o, i) => {
+      expect(o.index).toBe(i);
+      expect([o.source, o.target, o.bend, o.loopIndex, o.self]).toEqual([d.source[i], d.target[i], d.bend[i], d.loopIndex[i], d.self(i)]);
+      expect(o.edge).toBe(d.edge(i));
+      expect(o.bundle).toEqual(d.bundle(i));
+    });
+    e.toggleGroup("g");
+    expect(e.edges).not.toBe(objects);
+    expect(e.edges.length).toBe(8);
+  });
+});
+
+describe("edge ids", () => {
+  /** The ids as the engine gave them before they were made on demand: every id made and checked in one set. */
+  function reference(data: GraphData): string[] {
+    const nodes = new Set(data.nodes.map((n) => n.id));
+    const ids = new Set<string>();
+    const pairCount = new Map<string, number>();
+    const out: string[] = [];
+    for (const edge of data.edges) {
+      if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue;
+      const pair = edge.from < edge.to ? `${edge.from}\u{e000}${edge.to}` : `${edge.to}\u{e000}${edge.from}`;
+      const nth = pairCount.get(pair) ?? 0;
+      pairCount.set(pair, nth + 1);
+      let id = edge.id ?? `${edge.from}->${edge.to}#${nth}`;
+      if (ids.has(id)) {
+        const base = id;
+        let suffix = out.length;
+        do id = `${base}~${suffix++}`;
+        while (ids.has(id));
+      }
+      ids.add(id);
+      out.push(id);
+    }
+    return out;
+  }
+
+  function random(seed: number) {
+    let s = seed;
+    return () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648);
+  }
+
+  test("are what they were: made ones numbered per pair, repeats renamed, also when node ids could make the same one", () => {
+    const tricky = ["a", "b", "a-", ">b", "a->", "b#0", "c", "-", ">", "x->y", "#1"];
+    for (let seed = 1; seed <= 40; seed++) {
+      const r = random(seed);
+      // Even seeds: plain node ids (made ids are made on demand); odd: ids with "->" (all made and checked).
+      const pool = seed % 2 === 0 ? tricky.filter((id) => !id.includes("->")) : tricky;
+      const nodes = pool.map((id) => ({ id }));
+      const edges = Array.from({ length: 60 }, () => {
+        const from = pool[Math.floor(r() * pool.length)];
+        const to = r() < 0.1 ? "missing" : pool[Math.floor(r() * pool.length)];
+        const pick = r();
+        const id =
+          pick < 0.5 ? undefined
+          : pick < 0.7 ? `e${Math.floor(r() * 8)}`
+          : pick < 0.8 && seed % 4 === 1 ? `${from}->${to}#${Math.floor(r() * 3)}`
+          : `own${Math.floor(r() * 30)}`;
+        return id === undefined ? { from, to } : { id, from, to };
+      });
+      const data = { nodes, edges };
+      const e = sized();
+      e.setData(data);
+      expect(e.edges.map((x) => x.id)).toEqual(reference(data));
+    }
+  });
+
+  test("an edge without an id is the same copy each time it is asked for; one with its own id is the data's object", () => {
+    const own = { id: "x", from: "a", to: "b" };
+    const e = sized();
+    e.setData({ nodes: [{ id: "a" }, { id: "b" }], edges: [own, { from: "a", to: "b" }] });
+    const [first, second] = e.edgesOf("a");
+    expect(first).toBe(own);
+    expect(second.id).toBe("a->b#1");
+    expect(e.edgesOf("b")[1]).toBe(second);
+    e.setSelected({ kind: "edge", id: "a->b#1" });
+    const sel = e.selection();
+    expect(sel?.kind === "edge" ? sel.edge : null).toBe(second);
   });
 });

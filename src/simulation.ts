@@ -57,7 +57,8 @@ export function lcg(seed = 1) {
 
 export class ForceSimulation {
   nodes: SimNode[] = [];
-  links: SimLink[] = [];
+  /** The links `setGraph` was given, by their ends only: link k joins nodes `ends[2k]` and `ends[2k + 1]`. */
+  private ends: Uint32Array = new Uint32Array(0);
   config: ForceConfig;
   alpha = 1;
   /** A cooling rate for this settle only (see `start`), in place of `config.alphaDecay`; null: the config's. */
@@ -130,13 +131,26 @@ export class ForceSimulation {
     ]);
   }
 
-  /** Replaces the nodes and links. Node objects are used as given, so their positions carry over. */
-  setGraph(nodes: SimNode[], links: SimLink[]) {
+  /** The links, made anew on each read: the simulation keeps only their ends. */
+  get links(): SimLink[] {
+    const ends = this.ends;
+    const links = new Array<SimLink>(ends.length >> 1);
+    for (let k = 0; k < links.length; k++) links[k] = { source: ends[2 * k], target: ends[2 * k + 1] };
+    return links;
+  }
+
+  /**
+   * Replaces the nodes and links. Node objects are used as given, so their positions carry over. The links can
+   * be given as their ends, link k joining nodes `links[2k]` and `links[2k + 1]`: no object per link (the
+   * simulation keeps that array). Links to a node that isn't there are left out.
+   */
+  setGraph(nodes: SimNode[], links: readonly SimLink[] | Uint32Array) {
     // The velocities live in Rust between ticks: bring them back to the nodes first, so the ones that stay
     // keep moving as they were (as they do in TypeScript), unless JS explicitly requested a velocity reset.
     if (this.kept && this.pendingAll !== 2) this.pullVelocities();
     this.nodes = nodes;
-    this.links = links;
+    const ends = links instanceof Uint32Array ? links : packLinks(links);
+    this.ends = ends;
     if (this.native) {
       this.pushGraph();
       if (this.kept) this.loadState();
@@ -144,11 +158,12 @@ export class ForceSimulation {
     }
     const n = nodes.length;
     const count = new Int32Array(n);
+    const total = ends.length >> 1;
     let m = 0;
-    for (let i = 0; i < links.length; i++) {
-      const s = links[i].source;
-      const t = links[i].target;
-      if (!(s >= 0 && s < n && t >= 0 && t < n)) continue;
+    for (let i = 0; i < total; i++) {
+      const s = ends[2 * i];
+      const t = ends[2 * i + 1];
+      if (!(s < n && t < n)) continue;
       count[s]++;
       count[t]++;
       m++;
@@ -157,10 +172,10 @@ export class ForceSimulation {
     this.linkTarget = new Int32Array(m);
     this.linkStrength = new Float64Array(m);
     this.linkBias = new Float64Array(m);
-    for (let i = 0, k = 0; i < links.length; i++) {
-      const s = links[i].source;
-      const t = links[i].target;
-      if (!(s >= 0 && s < n && t >= 0 && t < n)) continue;
+    for (let i = 0, k = 0; i < total; i++) {
+      const s = ends[2 * i];
+      const t = ends[2 * i + 1];
+      if (!(s < n && t < n)) continue;
       this.linkSource[k] = s;
       this.linkTarget[k] = t;
       const cs = count[s];
@@ -211,22 +226,29 @@ export class ForceSimulation {
     this.pendingAll = 0;
     this.pending.clear();
     native.dispose?.();
-    if (this.nodes.length > 0) this.setGraph(this.nodes, this.links);
+    if (this.nodes.length > 0) this.setGraph(this.nodes, this.ends);
   }
 
   /** Hands the links and groups to the Rust layout (groups as indices). */
   private pushGraph() {
     const nodes = this.nodes;
     const n = nodes.length;
-    const links = new Uint32Array(this.links.length * 2);
-    let m = 0;
-    for (let i = 0; i < this.links.length; i++) {
-      const s = this.links[i].source;
-      const t = this.links[i].target;
-      if (!(s >= 0 && s < n && t >= 0 && t < n)) continue;
-      links[m * 2] = s;
-      links[m * 2 + 1] = t;
-      m++;
+    const ends = this.ends;
+    const total = ends.length >> 1;
+    let valid = 0;
+    for (let i = 0; i < total; i++) if (ends[2 * i] < n && ends[2 * i + 1] < n) valid++;
+    // Sent as they are when every link is between nodes that are there (as from the engine); else the rest.
+    let links = ends;
+    if (valid < total) {
+      links = new Uint32Array(valid * 2);
+      for (let i = 0, m = 0; i < total; i++) {
+        const s = ends[2 * i];
+        const t = ends[2 * i + 1];
+        if (!(s < n && t < n)) continue;
+        links[m * 2] = s;
+        links[m * 2 + 1] = t;
+        m++;
+      }
     }
     const groups = new Int32Array(n);
     const index = new Map<string, number>();
@@ -240,7 +262,7 @@ export class ForceSimulation {
       if (g === undefined) index.set(group, (g = index.size));
       groups[i] = g;
     }
-    this.native!.setGraph(n, new Uint8Array(links.buffer, 0, m * 8), new Uint8Array(groups.buffer));
+    this.native!.setGraph(n, new Uint8Array(links.buffer, links.byteOffset, links.byteLength), new Uint8Array(groups.buffer));
   }
 
   /**
@@ -660,4 +682,15 @@ export function phyllotaxis(i: number, cx = 0, cy = 0, spacing = 10): { x: numbe
 function f64View(bytes: Uint8Array, count: number): Float64Array {
   const aligned = bytes.byteOffset % 8 === 0 ? bytes : bytes.slice();
   return new Float64Array(aligned.buffer, aligned.byteOffset, count);
+}
+
+/** Links as their ends; an end that is no node index (negative, fractional, NaN) becomes one no node has. */
+function packLinks(links: readonly SimLink[]): Uint32Array {
+  const ends = new Uint32Array(links.length * 2);
+  const end = (v: number) => (Number.isInteger(v) && v >= 0 && v < 0xffffffff ? v : 0xffffffff);
+  for (let k = 0; k < links.length; k++) {
+    ends[2 * k] = end(links[k].source);
+    ends[2 * k + 1] = end(links[k].target);
+  }
+  return ends;
 }
