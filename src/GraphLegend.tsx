@@ -2,7 +2,7 @@
  * `<GraphLegend>`: the categories (or groups) a `GraphView` shows, with their colors and counts, so node
  * color never carries meaning alone.
  */
-import { Text, View, type ViewStyle } from "nsh";
+import { computed, effect, signal, Text, View, type ViewStyle } from "nsh";
 import type { GraphController } from "./controller";
 
 export interface GraphLegendProps {
@@ -14,11 +14,34 @@ export interface GraphLegendProps {
   counts?: boolean;
   /** Lay the entries out in a row (wrapping) or a column. Default "row". */
   direction?: "row" | "column";
+  /** Show at most this many entries before collapsing the rest behind a "+N more" toggle. Omit or 0 to show all. */
+  maxItems?: number;
   style?: ViewStyle;
   class?: string;
 }
 
 export function GraphLegend(props: GraphLegendProps) {
+  const expanded = signal(false);
+  let lastKeys = "";
+  effect(() => {
+    const keys = props.controller.legend().map((e) => e.key).join("\0");
+    if (keys !== lastKeys) {
+      lastKeys = keys;
+      expanded.set(false);
+    }
+  });
+
+  const limit = computed(() => Math.max(0, props.maxItems ?? 0));
+  const hiddenCount = computed(() => {
+    const cap = limit();
+    const total = props.controller.legend().length;
+    return cap > 0 && total > cap ? total - cap : 0;
+  });
+  const visible = computed(() => {
+    const entries = props.controller.legend();
+    return hiddenCount() > 0 && !expanded() ? entries.slice(0, limit()) : entries;
+  });
+
   return (
     <View
       role="list"
@@ -26,13 +49,14 @@ export function GraphLegend(props: GraphLegendProps) {
       style={{
         flexDirection: (props.direction ?? "row") === "row" ? "row" : "column",
         flexWrap: "wrap",
+        alignItems: (props.direction ?? "row") === "row" ? "center" : "flex-start",
         gap: 8,
         columnGap: 14,
         ...props.style,
       }}
       class={props.class}
     >
-      <Each of={props.controller.legend()} key={(e) => e.key}>
+      <Each of={visible()} key={(e) => e.key}>
         {(entry) => (
           <View
             style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
@@ -44,6 +68,18 @@ export function GraphLegend(props: GraphLegendProps) {
           </View>
         )}
       </Each>
+      <If when={hiddenCount() > 0}>
+        <View
+          role="button"
+          testID="legend-toggle"
+          onPress={() => expanded.update((v) => !v)}
+          class="rounded-md bg-secondary hover:bg-accent px-2 py-0.5"
+        >
+          <Text class="text-xs text-muted-foreground">
+            {expanded() ? "Show less" : `+${hiddenCount()} more`}
+          </Text>
+        </View>
+      </If>
     </View>
   );
 }

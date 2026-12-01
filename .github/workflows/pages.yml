@@ -57,7 +57,8 @@ jobs:
           # iframe fetch the current index.html. The grep fails the build if no link was stamped.
           v="${GITHUB_SHA::10}"
           sed -i -E "s#(href|src)=\"(demo|gallery)/\"#\1=\"\2/?v=$v\"#g" _site/index.html
-          grep -c "/?v=$v\"" _site/index.html
+          sed -i -E "s#(href|src)=\"\.\./(demo|gallery)/\"#\1=\"../\2/?v=$v\"#g" _site/docs/index.html
+          grep -c "/?v=$v\"" _site/index.html _site/docs/index.html
           # Pages compresses on its own; the precompressed copies only add weight.
           find _site -name '*.br' -delete -o -name '*.gz' -delete
           touch _site/.nojekyll

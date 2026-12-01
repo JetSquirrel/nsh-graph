@@ -4,7 +4,7 @@ An interactive network graph view for [Native Shell (NSH)](https://nsh.dev), wri
 backend for large graphs. It draws on NSH's native `<Canvas>`, so it runs on every NSH platform: iOS, Android, macOS,
 Windows, Linux, GPUI, and the web. It ships as an [nshm](#install): `nsh add nsh-graph`.
 
-**[Live demo and showcase →](https://jetsquirrel.github.io/nsh-graph/)** ([gallery](https://jetsquirrel.github.io/nsh-graph/gallery/))
+**[Live demo and showcase →](https://jetsquirrel.github.io/nsh-graph/)** ([docs](https://jetsquirrel.github.io/nsh-graph/docs/) · [gallery](https://jetsquirrel.github.io/nsh-graph/gallery/))
 
 Its design draws on [gpui-graph](https://github.com/JetSquirrel/gpui-graph) (force model, community hulls, keyboard
 model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, controller methods, layouts).
