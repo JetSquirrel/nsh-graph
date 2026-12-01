@@ -8,6 +8,7 @@
  */
 import { test } from "nsh/test";
 import * as native from "nsh-graph/native";
+import { emptyEdges } from "../src/edges";
 import { GraphEngine } from "../src/engine";
 import { setNativeBackend, type NativeBackend } from "../src/native";
 import type { GraphData } from "../src/types";
@@ -81,8 +82,7 @@ test("memory: data, nodes only", async () => {
 
 // Attribution: load the graph, drop one structure, and see how much headroom comes back.
 const DROPS: Record<string, (e: Record<string, unknown>) => void> = {
-  edges: (e) => { e.edges = []; },
-  edgeById: (e) => { e.edgeById = new Map(); },
+  drawnEdges: (e) => { e.drawnEdges = emptyEdges(); },
   modelEdges: (e) => { e.modelEdges = []; },
   modelIncidence: (e) => { e.modelIncidence = { incStart: new Uint32Array(1), inc: new Uint32Array(0) }; },
   simEnds: (e) => { (e.sim as Record<string, unknown>).ends = new Uint32Array(0); },
@@ -128,7 +128,7 @@ for (const [name, rust, async] of [["", true, true], [" ts async", false, true],
 
 // The peak during a load, which is what has to fit: take `mb` first, then load (Rust backend). The largest `mb`
 // that still loads is the headroom at the peak.
-for (const mb of [128, 136, 144, 148, 152]) {
+for (const mb of [128, 136, 144, 152, 160, 168, 172, 176, 180, 184]) {
   test(`memory: peak, load after ${mb} MB`, async () => {
     for (let i = 0; i < mb; i++) keep.push(new Float64Array(131072));
     const data = grid(SIDE);

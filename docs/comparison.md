@@ -162,9 +162,10 @@ What it shows:
   handing it to the layout, the first layout ticks before the first frame, and fitting the view. Before loading was sliced,
   both stopped at 96,840, because the load ran past 2 s in one call. Before the memory work, the Rust backend
   stopped at 144,760 and TypeScript at 96,840, both on memory.
-- **Memory is still the limit.** Each node and edge still costs a few JS objects: the view's node, the edge,
-  its resolved copy with an id, and an entry in the maps by id. Neighbors, incident edges and the links the
-  layout gets are typed arrays already. See [Memory per item](#memory-per-item).
+- **Memory is still the limit.** Each node still costs a few JS objects (the view's node, entries in the maps
+  by id), and each edge without an id of its own a copy that carries the one made for it. Neighbors, incident
+  edges, the drawn edges and the links the layout gets are typed arrays already. See
+  [Memory per item](#memory-per-item).
 - **Drawing it isn't the same as moving it.** With TypeScript, a step plus a frame stays under 100 ms (10 frames
   a second) up to about 44 × 44 (5,720). The Rust backend does that up to about 121 × 121 (43,681): 95 ms in this
   run, and 103 ms in one before it, so right at the line.
@@ -213,26 +214,32 @@ vary with the window, and the headless numbers above are the ones to compare.
 ### Memory per item
 
 `perf/memory.test.ts` measures what a stage holds: it allocates 1 MB blocks until NSH stops it, so it reads in
-steps of 4 MB. On the 180 × 180 grid (96,840 nodes + links), the data costs about 170 bytes per item. The engine
-costs about 780, after two changes that replaced objects per node with typed arrays (compressed rows):
+steps of 2 to 4 MB. On the 180 × 180 grid (96,840 nodes + links), the data costs about 170 bytes per item. The
+engine costs about 475, after three changes that replaced objects per node or edge with typed arrays:
 
 | | Engine | Per item |
 |---|---|---|
 | Before | 136 MB | 1,470 bytes |
 | The drawn graph's neighbors and incident edges in typed arrays (`Adjacency` in `src/groups.ts`), not a `Set` and an array per node | 104 MB | 1,130 bytes |
 | The data's incident edges and degrees in typed arrays too (`Incidence`), not two maps by id, and the links the layout gets as their ends, not an object each | 72 MB | 780 bytes |
+| The drawn edges as columns (`DrawnEdges` in `src/edges.ts`): typed arrays for their ends, curve and loop number, and the data's edge by index, not an object and an entry in a map by id per edge | 44 MB | 475 bytes |
+
+`engine.edges` still gives the drawn edges as objects, made when first asked for; the engine and the renderer read
+the columns. The map from edge ids is made when something first looks an edge up by id (selecting one).
 
 A load needs more than the graph it ends with, and that peak is what has to fit under the cap. It comes while the
-first layout is placed from graph distances (pivot MDS). At 180 × 180 it is about 106 MB with the data, against
-88 MB once loaded: a load still succeeds after 144 MB of other allocations, not after 148. It was about 123 MB,
-until two more changes: pivot MDS squares and centers its distances in place, in one matrix instead of two, and
-what reading the edges needs only while it works (a set of every edge id, a count per pair of nodes) is gone
-before the layout starts. Together, these changes let the Rust backend go from 144,760 nodes + links to 214,936.
+first layout is placed from graph distances (pivot MDS). At 180 × 180 it is now about 82 MB with the data, against
+60 MB once loaded: a load still succeeds after 168 MB of other allocations, not after 172. Before the edge
+columns it was about 106 MB, and before that about 123 MB, until pivot MDS squared and centered its distances in
+place, in one matrix instead of two, and what reading the edges needs only while it works (a set of every edge id,
+a count per pair of nodes) was gone before the layout started. Together, these changes let the Rust backend go
+from 144,760 nodes + links to 214,936. The next size, 322,096, would need about 273 MB at that rate.
 
 A graph that is dropped gives its memory back at once: none of this holds a reference cycle that would wait for
 QuickJS's cycle collector. To load 479,200 nodes + links, the peak has to stay under about 550 bytes per item,
-data included. What is left is mostly objects per node and edge: the view's node, the edge, the edge's resolved
-copy with an id, and entries in the maps by id.
+data included; it is about 890 now. What is left is mostly objects per node, and the copy of each edge without
+an id of its own that carries the id made for it: the view's node, the edge's resolved copy, and entries in the
+maps by id.
 
 The gallery (`nsh run example/Gallery.tsx`) also redoes VivaGraphJS's examples
 ([hello, groups, light, big, 3d, dynamic](https://github.com/anvaka/VivaGraphJS/tree/master/examples)) with

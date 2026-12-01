@@ -3,7 +3,8 @@
  * draw-graph projection. Pure TypeScript, no NSH imports.
  */
 import { strokeWidth, type Pt } from "./geometry";
-import type { EngineEdge, EngineNode } from "./engine";
+import { DrawnEdges, type GroupEdge } from "./edges";
+import type { EngineNode } from "./engine";
 import type { GraphNode, ResolvedEdge } from "./types";
 
 /**
@@ -148,8 +149,7 @@ export function* adjacencySteps(n: number, ends: Uint32Array, chunkMask: number)
 export interface StagedProjection<N, E> {
   drawn: StagedDrawnNode<N>[];
   byId: Map<string, EngineNode<N>>;
-  edges: EngineEdge<E>[];
-  edgeById: Map<string, EngineEdge<E>>;
+  edges: DrawnEdges<E>;
   customEdges: number[];
   bundleCount: number;
   added: number;
@@ -359,97 +359,102 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     return drawnIndexByModelId.get(id)!;
   };
 
-  const edges: EngineEdge<E>[] = [];
-  const merged = new Map<string, EngineEdge<E>>();
-  for (const edge of modelEdges) {
+  // The drawn edges, as columns (at most one per data edge; trimmed below).
+  const cap = modelEdges.length;
+  const source = new Uint32Array(cap);
+  const target = new Uint32Array(cap);
+  const modelEdge = new Uint32Array(cap);
+  // Edges to or from a super node merge into one per direction: by drawn index, and by their ends.
+  const groupEdges = new Map<number, GroupEdge<E>>();
+  const merged = new Map<string, number>();
+  let m = 0;
+  for (let k = 0; k < modelEdges.length; k++) {
     if ((++work & chunkMask) === 0) yield;
+    const edge = modelEdges[k];
     const si = slotIndex(edge.from);
     const ti = slotIndex(edge.to);
-    const s = drawn[si];
-    const t = drawn[ti];
-    const touchesGroup = s.superOf !== null || t.superOf !== null;
+    const touchesGroup = drawn[si].superOf !== null || drawn[ti].superOf !== null;
     if (touchesGroup && si === ti) continue; // inside a collapsed group
-    const key = touchesGroup ? `${si},${ti}` : "";
-    const into = touchesGroup ? merged.get(key) : undefined;
-    if (into) {
-      into.bundle!.push(edge);
-      continue;
+    if (touchesGroup) {
+      const key = `${si},${ti}`;
+      const into = merged.get(key);
+      if (into !== undefined) {
+        groupEdges.get(into)!.members.push(edge);
+        continue;
+      }
+      merged.set(key, m);
+      groupEdges.set(m, { members: [edge], made: null });
     }
-    const e: EngineEdge<E> = {
-      index: edges.length,
-      id: edge.id,
-      edge,
-      source: si,
-      target: ti,
-      bend: 0,
-      self: si === ti,
-      loopIndex: 0,
-      bundle: touchesGroup ? [edge] : null,
-    };
-    edges.push(e);
-    if (touchesGroup) merged.set(key, e);
+    source[m] = si;
+    target[m] = ti;
+    modelEdge[m] = k;
+    m++;
   }
 
   let bundleCount = 0;
-  for (const e of merged.values()) {
-    const count = e.bundle!.length;
+  for (const [i, g] of groupEdges) {
+    const count = g.members.length;
     if (count < 2) continue; // one edge: drawn as it is, only its end moved
-    const from = drawn[e.source].id;
-    const to = drawn[e.target].id;
-    e.id = bundleId(from, to);
-    e.edge = { id: e.id, from, to, caption: `×${count}`, width: Math.min(6, 1.5 + Math.sqrt(count - 1)) };
+    const from = drawn[source[i]].id;
+    const to = drawn[target[i]].id;
+    const id = bundleId(from, to);
+    g.made = { id, from, to, caption: `×${count}`, width: Math.min(6, 1.5 + Math.sqrt(count - 1)) };
     bundleCount++;
   }
 
   // Number parallel edges and loops, and count degrees as drawn (neighbors and incident edges: `adjacencySteps`).
+  const loopIndex = new Uint32Array(m);
+  const bend = new Float64Array(m);
   const pairCount = new Map<number, number>();
-  const pairs = new Float64Array(edges.length);
-  const edgeById = new Map<string, EngineEdge<E>>();
-  const ends = new Uint32Array(edges.length * 2);
-  for (let i = 0; i < edges.length; i++) {
+  const pairs = new Float64Array(m);
+  const ends = new Uint32Array(m * 2);
+  for (let i = 0; i < m; i++) {
     if ((++work & chunkMask) === 0) yield;
-    const e = edges[i];
-    const s = drawn[e.source];
-    const t = drawn[e.target];
-    const pair = pairKey(e.source, e.target, drawn.length);
+    const si = source[i];
+    const ti = target[i];
+    const pair = pairKey(si, ti, drawn.length);
     const nth = pairCount.get(pair) ?? 0;
     pairCount.set(pair, nth + 1);
-    e.loopIndex = nth;
+    loopIndex[i] = nth;
     pairs[i] = pair;
-    edgeById.set(e.id, e);
-    ends[2 * i] = e.source;
-    ends[2 * i + 1] = e.target;
-    s.degree++;
-    if (s !== t) t.degree++;
+    ends[2 * i] = si;
+    ends[2 * i + 1] = ti;
+    drawn[si].degree++;
+    if (si !== ti) drawn[ti].degree++;
   }
   const adjacency = yield* adjacencySteps(drawn.length, ends, chunkMask);
+  const edges = new DrawnEdges<E>(
+    m,
+    { source: source.slice(0, m), target: target.slice(0, m), bend, loopIndex, modelEdge: modelEdge.slice(0, m) },
+    modelEdges,
+    groupEdges,
+  );
 
   const customEdges: number[] = [];
-  for (let i = 0; i < edges.length; i++) {
+  for (let i = 0; i < m; i++) {
     if ((++work & chunkMask) === 0) yield;
-    const e = edges[i];
-    if (e.edge.color || strokeWidth(e.edge.width) !== 1.5) customEdges.push(i);
-    if (e.self) continue;
-    const m = pairCount.get(pairs[i])!;
-    if (m < 2) continue;
-    // Spread m parallel edges symmetrically; flip for edges drawn the other way round.
-    const offset = (e.loopIndex - (m - 1) / 2) * PARALLEL_SPACING;
-    e.bend = drawn[e.source].id < drawn[e.target].id ? offset : -offset;
+    const e = edges.edge(i);
+    if (e.color || strokeWidth(e.width) !== 1.5) customEdges.push(i);
+    if (source[i] === target[i]) continue;
+    const count = pairCount.get(pairs[i])!;
+    if (count < 2) continue;
+    // Spread parallel edges symmetrically; flip for edges drawn the other way round.
+    const offset = (loopIndex[i] - (count - 1) / 2) * PARALLEL_SPACING;
+    bend[i] = drawn[source[i]].id < drawn[target[i]].id ? offset : -offset;
   }
   yield;
 
   let packedEdges: Uint8Array | null = null;
   if (packForPainter) {
     yield;
-    const packed = new Float64Array(edges.length * 5);
-    for (let i = 0, o = 0; i < edges.length; i++, o += 5) {
+    const packed = new Float64Array(m * 5);
+    for (let i = 0, o = 0; i < m; i++, o += 5) {
       if ((++work & chunkMask) === 0) yield;
-      const e = edges[i];
-      packed[o] = e.source;
-      packed[o + 1] = e.target;
-      packed[o + 2] = e.bend;
-      packed[o + 3] = e.self ? 1 : 0;
-      packed[o + 4] = e.loopIndex;
+      packed[o] = source[i];
+      packed[o + 1] = target[i];
+      packed[o + 2] = bend[i];
+      packed[o + 3] = source[i] === target[i] ? 1 : 0;
+      packed[o + 4] = loopIndex[i];
     }
     packedEdges = new Uint8Array(packed.buffer);
   }
@@ -458,7 +463,6 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     drawn,
     byId,
     edges,
-    edgeById,
     customEdges,
     bundleCount,
     added,

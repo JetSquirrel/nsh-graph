@@ -132,7 +132,11 @@ export interface RenderPaths {
  * nodes are traced in Rust and drawn as a few paths; without, they are traced here, call by call.
  */
 export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, width: number, height: number, paths?: RenderPaths) {
-  const { nodes, edges, k, tx, ty, options } = engine;
+  const { nodes, k, tx, ty, options } = engine;
+  const edges = engine.drawnEdges;
+  const eSource = edges.source;
+  const eTarget = edges.target;
+  const eBend = edges.bend;
   const native = engine.painter && paths ? { painter: engine.painter, path: paths.path } : null;
   if (theme.background) {
     cx.fillStyle = theme.background;
@@ -176,7 +180,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     if (x >= vx0 && x <= vx1 && y >= vy0 && y <= vy1) inView[i] = 1;
   }
   const edgeVisible = (i: number) =>
-    inView[edges[i].source] === 1 || inView[edges[i].target] === 1 || engine.edgeMayTouch(i, vx0, vy0, vx1, vy1);
+    inView[eSource[i]] === 1 || inView[eTarget[i]] === 1 || engine.edgeMayTouch(i, vx0, vy0, vx1, vy1);
   const shape = (i: number) => engine.edgeShape(i);
 
   cx.save();
@@ -226,7 +230,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   if (selEdge >= 0) states[selEdge] = 2;
   const state = (i: number) => states[i] as 0 | 1 | 2;
   const arrowLen = (w: number) => Math.max(7, w * 3.2);
-  const edgeWidth = (i: number) => Math.max(strokeWidth(edges[i].edge.width), 0.75 * px);
+  const edgeWidth = (i: number) => Math.max(strokeWidth(edges.edge(i).width), 0.75 * px);
 
   const tracePath = (s: EdgeShape, i: number) => {
     let bx = s.b.x;
@@ -261,10 +265,9 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
    * what drawing an edge costs. Its tip and angle go to `tips`, for `traceHead`.
    */
   const traceLine = (i: number, back: number) => {
-    const e = edges[i];
-    if (e.self || e.bend !== 0) return tracePath(shape(i), i);
-    const s = nodes[e.source];
-    const t = nodes[e.target];
+    const s = nodes[eSource[i]];
+    const t = nodes[eTarget[i]];
+    if (s === t || eBend[i] !== 0) return tracePath(shape(i), i);
     const dx = t.x - s.x;
     const dy = t.y - s.y;
     const len = Math.hypot(dx, dy) || 1e-6;
@@ -285,8 +288,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   };
   /** Traces edge i's arrow head, `len` long, after `traceLine` traced its line. */
   const traceHead = (i: number, len: number) => {
-    const e = edges[i];
-    if (e.self || e.bend !== 0) traceArrow(shape(i), i);
+    if (eSource[i] === eTarget[i] || eBend[i] !== 0) traceArrow(shape(i), i);
     else arrowAt(tips[i * 3], tips[i * 3 + 1], tips[i * 3 + 2], len);
   };
   // The batched edges all have the default width, so the same arrow.
@@ -316,7 +318,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       const keys = new Uint8Array(edges.length);
       for (let i = 0; i < edges.length; i++) {
         const st = sent[i];
-        keys[i] = st === 255 ? 255 : st === 0 ? 0 : st === 2 ? 1 : 2 + rank[edges[i].source];
+        keys[i] = st === 255 ? 255 : st === 0 ? 0 : st === 2 ? 1 : 2 + rank[eSource[i]];
       }
       const out = native.painter.traceEdgeBatches(keys, 2 + distinct.length, view);
       traced = [out[0], out[1], "", "", out[2], out[3]];
@@ -327,7 +329,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       const rest = sent === states ? states.slice() : sent;
       for (let i = 0; i < edges.length; i++) {
         if (rest[i] !== 1) continue;
-        perColor[rank[edges[i].source]][i] = 1;
+        perColor[rank[eSource[i]]][i] = 1;
         rest[i] = 255;
       }
       sent = rest;
@@ -341,7 +343,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     for (const i of customs) isCustom[i] = 1;
     for (let i = 0; i < edges.length; i++) {
       if (isCustom[i] !== 0 || !edgeVisible(i)) continue;
-      if (tint && states[i] === 1) tinted[rank[edges[i].source]].push(i);
+      if (tint && states[i] === 1) tinted[rank[eSource[i]]].push(i);
       else batches[states[i]].push(i);
     }
   }
@@ -350,7 +352,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     cx.globalAlpha = pass === 0 ? DIM : 1;
     for (const i of customs) {
       if (states[i] !== pass || !edgeVisible(i)) continue;
-      const e = edges[i].edge;
+      const e = edges.edge(i);
       const len = arrowLen(edgeWidth(i));
       cx.beginPath();
       traceLine(i, len * 0.7);
@@ -689,9 +691,8 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     // Highlighted edges first, so theirs win the space.
     const candidates: number[] = [];
     for (let i = 0; i < edges.length; i++) {
-      const e = edges[i];
-      if (!e.edge.caption || state(i) === 0) continue;
-      if (options.edgeLabels || (e.bundle !== null && e.bundle.length > 1)) candidates.push(i);
+      if (!edges.edge(i).caption || state(i) === 0) continue;
+      if (options.edgeLabels || edges.isBundle(i)) candidates.push(i);
     }
     candidates.sort((a, b) => state(b) - state(a) || a - b);
     for (const i of candidates) {
@@ -700,7 +701,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       if (!edgeVisible(i)) continue;
       const s = shape(i);
       const p = engine.graphToScreen(s.mid.x, s.mid.y);
-      const text = truncate(edges[i].edge.caption!, 24);
+      const text = truncate(edges.edge(i).caption!, 24);
       const w = measure(cx, font, text) + 4;
       // Only when the edge is long enough on screen to carry it.
       const span = Math.hypot(s.b.x - s.a.x, s.b.y - s.a.y) * k;

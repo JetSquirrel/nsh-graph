@@ -386,3 +386,47 @@ describe("the data's incidence", () => {
     expect(e.edgesOf("d").map((ed) => ed.id)).toEqual(["d->b#0"]);
   });
 });
+
+describe("drawn edges as columns", () => {
+  test("a bundle is its made-up edge; a single edge to a super node is the data's own; ids find either", () => {
+    const e = sized();
+    e.setData(communities());
+    e.toggleGroup("g");
+    const d = e.drawnEdges;
+    const bundles = d.bundles();
+    expect(bundles.length).toBe(1);
+    const b = bundles[0];
+    expect(d.isBundle(b)).toBe(true);
+    expect(d.bundle(b)!.map((x) => x.id)).toEqual(["e4", "e5"]);
+    expect(d.edge(b).caption).toBe("×2");
+    expect(d.indexOf(d.id(b))).toBe(b);
+    const single = d.indexOf("e6");
+    expect(single).toBeGreaterThanOrEqual(0);
+    expect(d.isBundle(single)).toBe(false);
+    expect(d.bundle(single)!.map((x) => x.id)).toEqual(["e6"]);
+    expect(d.edge(single).id).toBe("e6");
+    const plain = d.indexOf("e8");
+    expect(d.bundle(plain)).toBe(null);
+    expect(d.indexOf("e1")).toBe(-1); // inside the collapsed group
+    expect(e.edgeIndex(d.id(b))).toBe(b);
+  });
+
+  test("engine.edges gives the same edges as objects, made once until the edges change", () => {
+    const e = sized();
+    e.setData(communities());
+    e.toggleGroup("g");
+    const objects = e.edges;
+    expect(e.edges).toBe(objects);
+    const d = e.drawnEdges;
+    expect(objects.length).toBe(d.length);
+    objects.forEach((o, i) => {
+      expect(o.index).toBe(i);
+      expect([o.source, o.target, o.bend, o.loopIndex, o.self]).toEqual([d.source[i], d.target[i], d.bend[i], d.loopIndex[i], d.self(i)]);
+      expect(o.edge).toBe(d.edge(i));
+      expect(o.bundle).toEqual(d.bundle(i));
+    });
+    e.toggleGroup("g");
+    expect(e.edges).not.toBe(objects);
+    expect(e.edges.length).toBe(8);
+  });
+});

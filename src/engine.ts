@@ -25,6 +25,7 @@ import {
 import { circularLayout, gridLayout, hierarchicalLayout, type LayoutNode, type Positions } from "./layouts";
 import { nativeBackend, type NativeBackend, type NativeGraphPainter } from "./native";
 import { OTHER, SlotAssigner, naturalCompare } from "./palette";
+import { DrawnEdges, emptyEdges } from "./edges";
 import { pivotLayout } from "./pivot";
 import { ForceSimulation, lcg, phyllotaxis, type SimNode } from "./simulation";
 import type {
@@ -63,6 +64,10 @@ export interface EngineNode<N = unknown> extends SimNode {
   members: number;
 }
 
+/**
+ * A drawn edge as one object, as `engine.edges` gives them (made on demand: the engine keeps its edges as columns,
+ * `engine.drawnEdges`).
+ */
 export interface EngineEdge<E = unknown> {
   /** Position of this edge in `engine.edges`. */
   index: number;
@@ -197,7 +202,9 @@ const VIEW_TWEEN_MS = 300;
 
 export class GraphEngine<N = unknown, E = unknown> {
   nodes: EngineNode<N>[] = [];
-  edges: EngineEdge<E>[] = [];
+  /** The drawn edges and bundles, as columns. */
+  drawnEdges: DrawnEdges<E> = emptyEdges<E>();
+  private edgeObjects: { version: number; edges: EngineEdge<E>[] } | null = null;
   options: EngineOptions;
   readonly sim: ForceSimulation;
 
@@ -234,7 +241,6 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   /** What is drawn, by id: the visible nodes of the data and the super nodes of collapsed groups. */
   private byId = new Map<string, EngineNode<N>>();
-  private edgeById = new Map<string, EngineEdge<E>>();
   /** The drawn nodes' neighbors and incident edges, for O(deg) focus computation. */
   private adj: Adjacency = EMPTY_ADJACENCY;
   /** Every node of the data by id, members of collapsed groups too (they keep their positions there). */
@@ -634,12 +640,11 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.anchors = proj.anchors;
 
     this.nodes = nodes;
-    this.edges = proj.edges;
+    this.drawnEdges = proj.edges;
     this.adj = proj.adjacency;
     this.customEdges = proj.customEdges;
     this.bundleCount = proj.bundleCount;
     this.byId = proj.byId;
-    this.edgeById = proj.edgeById;
     this.hubDegree = hubDegree;
     this.maxDegree = maxDegree;
     const hubs: number[] = [];
@@ -659,7 +664,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     const hadHover = this.hovered !== null;
     this.hovered = null;
     if (this.selected?.kind === "edge" || this.selected?.kind === "bundle") {
-      if (!proj.edgeById.has(this.selected.id)) this.setSelected(null);
+      if (proj.edges.indexOf(this.selected.id) < 0) this.setSelected(null);
     } else if (this.selected?.kind === "group") {
       if (!proj.supers.has(this.selected.id)) this.setSelected(null);
     } else if (this.selected) {
@@ -819,16 +824,42 @@ export class GraphEngine<N = unknown, E = unknown> {
     return -1;
   }
 
+  /**
+   * The drawn edges and bundles as objects, made when first asked for and kept until the edges change. The engine
+   * itself reads `drawnEdges`, which holds them as columns: on a big graph, these objects cost far more.
+   */
+  get edges(): EngineEdge<E>[] {
+    if (this.edgeObjects?.version === this.edgesVersion) return this.edgeObjects.edges;
+    const e = this.drawnEdges;
+    const edges: EngineEdge<E>[] = new Array(e.length);
+    for (let i = 0; i < e.length; i++) {
+      const edge = e.edge(i);
+      edges[i] = {
+        index: i,
+        id: edge.id,
+        edge,
+        source: e.source[i],
+        target: e.target[i],
+        bend: e.bend[i],
+        self: e.self(i),
+        loopIndex: e.loopIndex[i],
+        bundle: e.bundle(i),
+      };
+    }
+    this.edgeObjects = { version: this.edgesVersion, edges };
+    return edges;
+  }
+
   /** The index (in `edges`) of a drawn edge or bundle by id, or -1. */
   edgeIndex(id: string): number {
-    return this.edgeById.get(id)?.index ?? -1;
+    return this.drawnEdges.indexOf(id);
   }
 
   /** The index (in `edges`) of the currently selected edge or bundle, or -1. */
   selectedEdgeIndex(): number {
     const s = this.selected;
     if (!s || (s.kind !== "edge" && s.kind !== "bundle")) return -1;
-    return this.edgeById.get(s.id)?.index ?? -1;
+    return this.drawnEdges.indexOf(s.id);
   }
 
   /** Gives palette slots to the categories (or groups) shown, biggest first. */
@@ -993,7 +1024,8 @@ export class GraphEngine<N = unknown, E = unknown> {
       group: n.group,
       degree: n.degree,
     }));
-    const layoutEdges = this.edges.map((e) => ({ source: e.source, target: e.target }));
+    const de = this.drawnEdges;
+    const layoutEdges = Array.from({ length: de.length }, (_, i) => ({ source: de.source[i], target: de.target[i] }));
     const targets =
       o.layout === "hierarchical"
         ? hierarchicalLayout(layoutNodes, layoutEdges, o.hierarchical)
@@ -1364,10 +1396,10 @@ export class GraphEngine<N = unknown, E = unknown> {
   /** Edge i's shape at the current positions, computed when first asked for and kept until they move. */
   edgeShape(i: number): EdgeShape {
     if (this.shapeStamp[i] === this.geometryVersion) return this.shapes[i];
-    const e = this.edges[i];
-    const s = this.nodes[e.source];
-    const t = this.nodes[e.target];
-    const shape = edgeShape(s, s.r, t, t.r, e.bend, e.self, e.loopIndex);
+    const e = this.drawnEdges;
+    const s = this.nodes[e.source[i]];
+    const t = this.nodes[e.target[i]];
+    const shape = edgeShape(s, s.r, t, t.r, e.bend[i], s === t, e.loopIndex[i]);
     this.shapes[i] = shape;
     this.shapeStamp[i] = this.geometryVersion;
     return shape;
@@ -1375,7 +1407,7 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   /** Every edge's shape. */
   edgeShapes(): EdgeShape[] {
-    return this.edges.map((_, i) => this.edgeShape(i));
+    return Array.from({ length: this.drawnEdges.length }, (_, i) => this.edgeShape(i));
   }
 
   /**
@@ -1383,10 +1415,10 @@ export class GraphEngine<N = unknown, E = unknown> {
    * loop), so off-screen edges and edges far from a pointer are skipped without computing their shapes.
    */
   edgeMayTouch(i: number, x0: number, y0: number, x1: number, y1: number): boolean {
-    const e = this.edges[i];
-    const s = this.nodes[e.source];
-    const t = this.nodes[e.target];
-    const pad = Math.max(s.r, t.r) + (e.self ? s.r * 3.2 + 18 : Math.abs(e.bend) * 2);
+    const e = this.drawnEdges;
+    const s = this.nodes[e.source[i]];
+    const t = this.nodes[e.target[i]];
+    const pad = Math.max(s.r, t.r) + (s === t ? s.r * 3.2 + 18 : Math.abs(e.bend[i]) * 2);
     return !(
       Math.max(s.x, t.x) + pad < x0 ||
       Math.min(s.x, t.x) - pad > x1 ||
@@ -1411,8 +1443,13 @@ export class GraphEngine<N = unknown, E = unknown> {
       const group = n.superOf !== null ? this.group(n.superOf) : undefined;
       return group ? { kind: "group", group } : { kind: "node", node: n.node };
     }
-    const e = this.edges[index];
-    return e.bundle && e.bundle.length > 1 ? { kind: "bundle", edges: e.bundle } : { kind: "edge", edge: e.edge };
+    return this.edgeTarget(index);
+  }
+
+  /** Drawn edge i to the host: a bundle of the data's edges, or one edge. */
+  private edgeTarget(i: number): HitTarget<N, E> & { kind: "edge" | "bundle" } {
+    const e = this.drawnEdges;
+    return e.isBundle(i) ? { kind: "bundle", edges: e.bundle(i)! } : { kind: "edge", edge: e.edge(i) };
   }
 
   hitIndex(sx: number, sy: number, slop = 2): { kind: "node" | "edge"; index: number } | null {
@@ -1427,8 +1464,8 @@ export class GraphEngine<N = unknown, E = unknown> {
     }
     let best = -1;
     let bestD = Infinity;
-    for (let i = 0; i < this.edges.length; i++) {
-      const tolerance = Math.max(3, strokeWidth(this.edges[i].edge.width) / 2) / this.k + s;
+    for (let i = 0; i < this.drawnEdges.length; i++) {
+      const tolerance = Math.max(3, strokeWidth(this.drawnEdges.edge(i).width) / 2) / this.k + s;
       if (!this.edgeMayTouch(i, p.x - tolerance, p.y - tolerance, p.x + tolerance, p.y + tolerance)) continue;
       const d = edgeDistance(p, this.edgeShape(i));
       if (d <= tolerance && d < bestD) {
@@ -1472,11 +1509,11 @@ export class GraphEngine<N = unknown, E = unknown> {
         if (this.supers.has(sel.id)) next = { kind: "group", id: sel.id };
       } else if (sel.kind === "bundle") {
         const id = "id" in sel ? sel.id : bundleId(this.resolveDrawnId(sel.from), this.resolveDrawnId(sel.to));
-        const e = this.edgeById.get(id);
-        if (e && e.bundle && e.bundle.length > 1) next = { kind: "bundle", id: e.id };
+        const i = this.drawnEdges.indexOf(id);
+        if (i >= 0 && this.drawnEdges.isBundle(i)) next = { kind: "bundle", id };
       } else if (sel.kind === "edge") {
-        const e = this.edgeById.get(sel.id);
-        if (e) next = e.bundle && e.bundle.length > 1 ? { kind: "bundle", id: e.id } : { kind: "edge", id: e.id };
+        const i = this.drawnEdges.indexOf(sel.id);
+        if (i >= 0) next = { kind: this.drawnEdges.isBundle(i) ? "bundle" : "edge", id: sel.id };
       }
     }
     const a = this.selected;
@@ -1547,9 +1584,8 @@ export class GraphEngine<N = unknown, E = unknown> {
       const group = this.group(s.id);
       return group ? { kind: "group", group } : null;
     }
-    const e = this.edgeById.get(s.id);
-    if (!e) return null;
-    return e.bundle && e.bundle.length > 1 ? { kind: "bundle", edges: e.bundle } : { kind: "edge", edge: e.edge };
+    const i = this.drawnEdges.indexOf(s.id);
+    return i >= 0 ? this.edgeTarget(i) : null;
   }
 
   /** Selects what is under (sx, sy), or clears the selection over the background. */
@@ -1601,9 +1637,10 @@ export class GraphEngine<N = unknown, E = unknown> {
   }
 
   private selectEdgeAt(index: number) {
-    const e = this.edges[index];
-    if (!e) return;
-    this.setSelected(e.bundle && e.bundle.length > 1 ? { kind: "bundle", id: e.id } : { kind: "edge", id: e.id });
+    const e = this.drawnEdges;
+    if (!(index >= 0 && index < e.length)) return;
+    const id = e.id(index);
+    this.setSelected(e.isBundle(index) ? { kind: "bundle", id } : { kind: "edge", id });
   }
 
   /** Selects drawn node i: a node of the data, or a collapsed group by its super node. */
@@ -1682,7 +1719,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       this.hovered ??
       (this.selected
         ? this.selected.kind === "edge" || this.selected.kind === "bundle"
-          ? { kind: "edge" as const, index: this.edgeById.get(this.selected.id)?.index ?? -1 }
+          ? { kind: "edge" as const, index: this.drawnEdges.indexOf(this.selected.id) }
           : { kind: "node" as const, index: this.selectedIndex() }
         : null);
     if (!f || f.index < 0) return null;
@@ -1694,8 +1731,8 @@ export class GraphEngine<N = unknown, E = unknown> {
       this.addIncident(f.index, edges);
       return { nodes, edges };
     }
-    const e = this.edges[f.index];
-    return { nodes: new Set([e.source, e.target]), edges: new Set([f.index]) };
+    const e = this.drawnEdges;
+    return { nodes: new Set([e.source[f.index], e.target[f.index]]), edges: new Set([f.index]) };
   }
 
   /** Adds drawn node i's neighbors to `into`. */
@@ -1985,15 +2022,14 @@ export class GraphEngine<N = unknown, E = unknown> {
   private syncPainterEdges(painter: NativeGraphPainter) {
     const state = this.getPainterState(painter);
     if (state.edgesVersion === this.edgesVersion) return;
-    const edges = this.edges;
-    const packed = new Float64Array(edges.length * 5);
-    for (let i = 0, o = 0; i < edges.length; i++, o += 5) {
-      const e = edges[i];
-      packed[o] = e.source;
-      packed[o + 1] = e.target;
-      packed[o + 2] = e.bend;
-      packed[o + 3] = e.self ? 1 : 0;
-      packed[o + 4] = e.loopIndex;
+    const e = this.drawnEdges;
+    const packed = new Float64Array(e.length * 5);
+    for (let i = 0, o = 0; i < e.length; i++, o += 5) {
+      packed[o] = e.source[i];
+      packed[o + 1] = e.target[i];
+      packed[o + 2] = e.bend[i];
+      packed[o + 3] = e.source[i] === e.target[i] ? 1 : 0;
+      packed[o + 4] = e.loopIndex[i];
     }
     painter.setEdges(new Uint8Array(packed.buffer));
     state.edgesVersion = this.edgesVersion;
