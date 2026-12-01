@@ -715,7 +715,7 @@ opt-level = 3</code></pre>
       <section class="doc-sec" id="headless">
         <h2>Headless use</h2>
         <p>
-          The core engine, layout algorithms, renderer, and Neptune parsers are plain TypeScript with zero NSH imports. You can run them in Node, Bun, Web Workers, tests, or any Canvas 2D context:
+          Import from <code>"nsh-graph/core"</code> for the runtime-agnostic core (engine, layout algorithms, renderer, palette, and Neptune parsers) with zero <code>"nsh"</code> imports—ready for Node, Bun, Deno, Web Workers, tests, or any standalone Canvas 2D context:
         </p>
         <div class="code-wrap">
           <pre><code><span class="k">import</span> {
@@ -728,7 +728,7 @@ opt-level = 3</code></pre>
   renderGraph,
   fromOpenCypher,
   fromGremlin,
-} <span class="k">from</span> <span class="s">"nsh-graph"</span>;</code></pre>
+} <span class="k">from</span> <span class="s">"nsh-graph/core"</span>;</code></pre>
           <button class="copy-btn" type="button">Copy</button>
         </div>
       </section>

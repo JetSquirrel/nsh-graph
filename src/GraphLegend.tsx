@@ -2,7 +2,7 @@
  * `<GraphLegend>`: the categories (or groups) a `GraphView` shows, with their colors and counts, so node
  * color never carries meaning alone.
  */
-import { computed, effect, signal, Text, View, type ViewStyle } from "nsh";
+import { computed, effect, signal, Text, View, type StyleProp, type ViewStyle } from "nsh";
 import type { GraphController } from "./controller";
 
 export interface GraphLegendProps {
@@ -16,7 +16,7 @@ export interface GraphLegendProps {
   direction?: "row" | "column";
   /** Show at most this many entries before collapsing the rest behind a "+N more" toggle. Omit or 0 to show all. */
   maxItems?: number;
-  style?: ViewStyle;
+  style?: StyleProp<ViewStyle>;
   class?: string;
 }
 
@@ -46,17 +46,25 @@ export function GraphLegend(props: GraphLegendProps) {
     <View
       role="list"
       accessibilityLabel="Legend"
-      style={{
-        flexDirection: (props.direction ?? "row") === "row" ? "row" : "column",
-        flexWrap: "wrap",
-        alignItems: (props.direction ?? "row") === "row" ? "center" : "flex-start",
-        gap: 8,
-        columnGap: 14,
-        ...props.style,
-      }}
+      style={[
+        {
+          flexDirection: (props.direction ?? "row") === "row" ? "row" : "column",
+          flexWrap: "wrap",
+          alignItems: (props.direction ?? "row") === "row" ? "center" : "flex-start",
+          gap: 8,
+          columnGap: 14,
+        },
+        props.style,
+      ]}
       class={props.class}
     >
-      <Each of={visible()} key={(e) => e.key}>
+      <Each
+        of={visible()}
+        key={(e, i) => {
+          const list = visible();
+          return list.findIndex((x) => x.key === e.key) === i ? e.key : `${e.key}\0${i}`;
+        }}
+      >
         {(entry) => (
           <View
             style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
@@ -72,8 +80,9 @@ export function GraphLegend(props: GraphLegendProps) {
         <View
           role="button"
           testID="legend-toggle"
+          accessibilityState={{ expanded: expanded() }}
           onPress={() => expanded.update((v) => !v)}
-          class="rounded-md bg-secondary hover:bg-accent px-2 py-0.5"
+          class="rounded-md bg-secondary hover:bg-accent active:bg-accent px-2 py-0.5"
         >
           <Text class="text-xs text-muted-foreground">
             {expanded() ? "Show less" : `+${hiddenCount()} more`}

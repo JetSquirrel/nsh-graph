@@ -5,6 +5,9 @@
   "build": 1,
   "nsh": ">=0.7",
   "resolve": {
-    "alias": { "nsh-graph": "../src/index.ts" }
+    "alias": {
+      "nsh-graph": "../src/index.ts",
+      "nsh-graph/core": "../src/core.ts"
+    }
   }
 }

@@ -289,7 +289,7 @@ export class GraphEngine<N = unknown, E = unknown> {
   private lastQuietDraw = -Infinity;
 
   /** Optional Rust painter constructor captured at creation time; instantiated lazily on first access. */
-  private readonly painterCtor: (new () => NativeGraphPainter) | null;
+  private painterCtor: (new () => NativeGraphPainter) | null;
   private _painter: NativeGraphPainter | null = null;
   private readonly painterStates = new WeakMap<NativeGraphPainter, PainterSyncState>();
   /** The edges with a color or width of their own, which are drawn one by one (the rest are batched). */
@@ -306,7 +306,7 @@ export class GraphEngine<N = unknown, E = unknown> {
   private pendingData: GraphDataInput<N, E> | null = null;
   private pendingSliceMs = LOAD_SLICE_MS;
   private loadRun: Promise<void> | null = null;
-  private afterLoad: (() => void)[] = [];
+  private afterLoad: { onLoaded: () => void; onCancelled?: () => void }[] = [];
   /** Bumped when radii or drawn edges change; tracked per painter via `painterStates`. */
   private radiiVersion = 0;
   private edgesVersion = 0;
@@ -368,11 +368,30 @@ export class GraphEngine<N = unknown, E = unknown> {
     return this.loadRun;
   }
 
-  /** Cancels any in-flight or queued `setDataAsync` load and drops pending `whenLoaded` callbacks. */
+  /** Cancels any in-flight or queued `setDataAsync` load and notifies or drops pending `whenLoaded` callbacks. */
   cancelLoad() {
     this.loadSteps_ = null;
     this.pendingData = null;
-    this.afterLoad = [];
+    if (this.afterLoad.length > 0) {
+      const cancelled = this.afterLoad;
+      this.afterLoad = [];
+      for (const w of cancelled) w.onCancelled?.();
+    }
+  }
+
+  /**
+   * Cancels any pending load and frees native Rust `ForceLayout` and `GraphPainter` instances immediately.
+   * Idempotent; safe to call on view unmount.
+   */
+  dispose() {
+    this.cancelLoad();
+    this.painterCtor = null;
+    if (this._painter !== null) {
+      const painter = this._painter;
+      this._painter = null;
+      painter.dispose?.();
+    }
+    this.sim.dispose();
   }
 
   /** Whether `setDataAsync` is part way through or has queued a load. */
@@ -380,9 +399,9 @@ export class GraphEngine<N = unknown, E = unknown> {
     return this.loadSteps_ !== null || this.pendingData !== null;
   }
 
-  /** Runs `fn` now, or once the data `setDataAsync` is loading is shown. */
-  whenLoaded(fn: () => void) {
-    if (this.loading) this.afterLoad.push(fn);
+  /** Runs `fn` now, or once the data `setDataAsync` is loading is shown (`onCancelled` runs if `cancelLoad` aborts it). */
+  whenLoaded(fn: () => void, onCancelled?: () => void) {
+    if (this.loading) this.afterLoad.push({ onLoaded: fn, onCancelled });
     else fn();
   }
 
@@ -407,7 +426,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     if (this.loading || this.afterLoad.length === 0) return;
     const queued = this.afterLoad;
     this.afterLoad = [];
-    for (const fn of queued) fn();
+    for (const w of queued) w.onLoaded();
   }
 
   private async runLoads() {
@@ -781,11 +800,15 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   /** What a group's hull and super node are captioned; null goes back to its id. */
   setGroupLabel(id: string, label: string | null) {
+    const prev = this.groupLabels.get(id);
     if (label === null) this.groupLabels.delete(id);
     else this.groupLabels.set(id, label);
     const s = this.supers.get(id);
     if (s) s.node = { ...s.node, caption: label ?? id };
     this.dirty = true;
+    if ((label ?? undefined) !== prev && this.selected?.kind === "group" && this.selected.id === id) {
+      this.changedSelection();
+    }
   }
 
   /** How many nodes and edges the data has (members of collapsed groups and bundled edges too). */
@@ -957,6 +980,7 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   private runLayout(alpha: number, first: boolean) {
     const o = this.options;
+    this.lastQuietDraw = -Infinity;
     if (o.layout === "force") {
       this.tween = null;
       if (first && this.pivotPlaced) {
@@ -1035,7 +1059,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     if (this.tween) {
       const t = this.tween;
       if (t.start < 0) t.start = time;
-      const u = Math.min(1, (time - t.start) / TWEEN_MS);
+      const u = clamp((time - t.start) / TWEEN_MS, 0, 1);
       const e = easeInOut(u);
       this.nodes.forEach((n, i) => {
         if (this.dragIndices.has(i)) return;
@@ -1096,7 +1120,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     if (this.viewTween) {
       const v = this.viewTween;
       if (v.start < 0) v.start = time;
-      const u = Math.min(1, (time - v.start) / VIEW_TWEEN_MS);
+      const u = clamp((time - v.start) / VIEW_TWEEN_MS, 0, 1);
       const e = easeInOut(u);
       this.k = v.from.k + (v.to.k - v.from.k) * e;
       this.tx = v.from.tx + (v.to.tx - v.from.tx) * e;
@@ -1832,7 +1856,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   /** Pins and their state apply to nodes of the data (hidden ones too) and to super nodes by their ids. */
   isPinned(id: string): boolean {
     const n = this.model.get(id) ?? this.byId.get(id);
-    return !!n && (n.fx !== null || n.fy !== null);
+    if (!n || (n.fx === null && n.fy === null)) return false;
+    return !(this.nodes[n.index] === n && this.tempPinned.has(n.index));
   }
 
   setPinned(id: string, pinned: boolean) {

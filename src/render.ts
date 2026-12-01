@@ -72,17 +72,20 @@ const MIN_NODE_PX = 1.75;
 /** A super node's inner ring: how far inside its edge, and how wide, in graph units (it zooms with the node). */
 const SUPER_RING_INSET = 5;
 const SUPER_RING_WIDTH = 2;
-const widthCache = new Map<string, number>();
+const widthCaches = new WeakMap<object, Map<string, number>>();
 /** Scratch space for `renderGraph`: the straight edges' arrow tips (x, y and angle per edge). */
 let tipBuffer = new Float64Array(0);
 
 function measure(cx: Ctx2D, font: string, text: string): number {
+  let cache = widthCaches.get(cx);
+  if (!cache) widthCaches.set(cx, (cache = new Map()));
   const key = font + String.fromCharCode(0xe000) + text;
-  let w = widthCache.get(key);
+  let w = cache.get(key);
   if (w === undefined) {
-    if (widthCache.size > 4000) widthCache.clear();
+    if (cache.size > 4000) cache.clear();
     w = cx.measureText(text).width;
-    widthCache.set(key, w);
+    if (Number.isFinite(w) && w >= 0) cache.set(key, w);
+    else w = 0;
   }
   return w;
 }
@@ -488,7 +491,8 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   cx.globalAlpha = 1;
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    if (n.fx === null && i !== hoverNode && (selNodes.size === 0 || !selNodes.has(i))) continue;
+    const pinned = engine.isPinnedIndex(i);
+    if (!pinned && i !== hoverNode && (selNodes.size === 0 || !selNodes.has(i))) continue;
     if (inView[i] === 0) continue;
     if (selNodes.has(i)) {
       cx.beginPath();
@@ -503,7 +507,7 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       cx.lineWidth = 2 * px;
       cx.stroke();
     }
-    if (n.fx !== null && i !== engine.dragging) {
+    if (pinned) {
       // Pinned: a small badge at the top right.
       const bx = n.x + n.r * 0.72;
       const by = n.y - n.r * 0.72;
@@ -595,13 +599,19 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     if (nodes[i].r * k >= 9 || emphasized(i)) blocked = true;
   }
   if (auto && blocked) {
-    // A little smaller than drawn, so captions may graze them; specks are left out.
+    // A little smaller than drawn, so captions may graze them; specks are left out. Clipped to the visible
+    // viewport so an oversized node or extreme zoom never fills thousands of off-screen grid cells.
+    const pad = 48;
     for (const i of onScreen) {
       const r = nodes[i].r * k * 0.85;
       if (r < 1.5) continue;
       const x = nodes[i].x * k + tx;
       const y = nodes[i].y * k + ty;
-      occupied.add({ x0: x - r, y0: y - r, x1: x + r, y1: y + r, owner: i, node: true });
+      const x0 = Math.max(-pad, x - r);
+      const y0 = Math.max(-pad, y - r);
+      const x1 = Math.min(width + pad, x + r);
+      const y1 = Math.min(height + pad, y + r);
+      if (x0 < x1 && y0 < y1) occupied.add({ x0, y0, x1, y1, owner: i, node: true });
     }
   }
 

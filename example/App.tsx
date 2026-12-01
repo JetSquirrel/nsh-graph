@@ -98,7 +98,7 @@ function App() {
   };
 
   return (
-    <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+    <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
       <View class="gap-2 border-b border-border px-4 py-3">
         <Row>
           <Text class="text-base font-semibold text-foreground mr-2">nsh-graph</Text>

@@ -10,6 +10,9 @@
     "network": { "hosts": ["raw.githubusercontent.com"] }
   },
   "resolve": {
-    "alias": { "nsh-graph": "../src/index.ts" }
+    "alias": {
+      "nsh-graph": "../src/index.ts",
+      "nsh-graph/core": "../src/core.ts"
+    }
   }
 }

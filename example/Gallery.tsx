@@ -6,12 +6,14 @@ import {
   effect,
   mount,
   Overlay,
+  platform,
   Scroll,
   setColorScheme,
   signal,
   Text,
   token,
   View,
+  windowSize,
   type ViewRef,
 } from "nsh";
 import { Input } from "nsh/base";
@@ -204,7 +206,7 @@ function DatasetPicker(props: {
         accessibilityState={{ expanded: open() }}
         onPress={toggle}
         class="flex-row items-center justify-between gap-2 rounded-md border border-border bg-card hover:bg-accent px-2.5 py-1"
-        style={{ minWidth: 210, maxWidth: 280 }}
+        style={{ minWidth: 160, maxWidth: 280, flexShrink: 1 }}
       >
         <Text class="text-xs font-medium text-foreground line-clamp-1" style={{ flexShrink: 1 }}>
           {props.loading() ? `${props.current().title}…` : props.current().label}
@@ -232,7 +234,7 @@ function DatasetPicker(props: {
           onCancel={close}
           testID="ds-popover"
           style={{
-            width: 340,
+            width: Math.min(340, Math.max(240, windowSize().width - 24)),
             maxHeight: 460,
             borderRadius: 10,
             borderWidth: 1,
@@ -248,7 +250,7 @@ function DatasetPicker(props: {
                 testID="ds-search"
                 value={query()}
                 placeholder={`Search ${catalog.length} graphs…`}
-                autoFocus
+                autoFocus={platform.desktop}
                 onChange={(e) => query.set(e.value)}
                 onSubmit={() => {
                   const first = firstMatch();
@@ -409,7 +411,7 @@ function Gallery() {
   };
 
   return (
-    <View class="flex-1 bg-background">
+    <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
       <View class="gap-1.5 border-b border-border px-3 py-2">
         <View class="flex-row flex-wrap items-center gap-1.5">
           <DatasetPicker

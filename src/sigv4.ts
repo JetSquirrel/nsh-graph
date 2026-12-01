@@ -82,6 +82,9 @@ function amzDate(date: Date): string {
 
 /** The headers to add to the request: `Authorization`, `X-Amz-Date` and, with a session token, `X-Amz-Security-Token`. */
 export async function signRequest(request: SignableRequest, options: SignOptions): Promise<Record<string, string>> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error("signRequest: WebCrypto (crypto.subtle) is unavailable (on the web, HTTPS or localhost is required)");
+  }
   const { region, service, credentials } = options;
   if (!credentials || typeof credentials.accessKeyId !== "string" || credentials.accessKeyId.trim() === "") {
     throw new Error("signRequest: credentials.accessKeyId must be a non-empty string");

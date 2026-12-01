@@ -1,4 +1,7 @@
 {
   "nsh": ">=0.7",
-  "exports": { "nsh-graph": "src/index.ts" }
+  "exports": {
+    "nsh-graph": "src/index.ts",
+    "nsh-graph/core": "src/core.ts"
+  }
 }

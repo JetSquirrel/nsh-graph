@@ -192,7 +192,26 @@ export class ForceSimulation {
 
   setConfig(config: Partial<ForceConfig>) {
     this.config = { ...this.config, ...config };
+    if (config.alphaDecay !== undefined) this.settleDecay = null;
     this.pushConfig();
+  }
+
+  /**
+   * Frees the underlying Rust `ForceLayout` instance early (important on WebAssembly and mobile where
+   * native linear memory is invisible to JS GC). Idempotent; falls back to TypeScript if used afterwards.
+   */
+  dispose() {
+    if (this.native === null) return;
+    const native = this.native;
+    this.native = null;
+    this.kept = false;
+    this.lastRun = null;
+    this.unsynced = false;
+    this.positions = null;
+    this.pendingAll = 0;
+    this.pending.clear();
+    native.dispose?.();
+    if (this.nodes.length > 0) this.setGraph(this.nodes, this.links);
   }
 
   /** Hands the links and groups to the Rust layout (groups as indices). */
