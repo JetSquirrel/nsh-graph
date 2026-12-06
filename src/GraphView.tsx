@@ -156,6 +156,12 @@ const CHUNKED_LOAD = 8_000;
 /** The tooltip's distance from the pointer, in points. */
 const TIP_OFFSET = 14;
 
+/** The canvas's accessibility hint: Shift adds to the selection only when the view allows several. */
+export const keyboardHint = (multiSelect: boolean): string =>
+  multiSelect
+    ? "Arrow keys move between nodes, Shift adds them to the selection, Enter opens one, plus and minus zoom, 0 fits"
+    : "Arrow keys move between nodes, Enter opens one, plus and minus zoom, 0 fits";
+
 /** Hit-test slop matches pointer precision: generous on fingers, crisp (matching hover) on mouse and pen. */
 const slopFor = (pointerType?: PointerType | null): number =>
   pointerType === "touch" ? HIT_SLOP_TOUCH : HIT_SLOP_FINE;
@@ -840,7 +846,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
         testID={props.testID}
         role="image"
         accessibilityLabel={label()}
-        accessibilityHint="Arrow keys move between nodes, Shift adds them to the selection, Enter opens one, plus and minus zoom, 0 fits"
+        accessibilityHint={keyboardHint(multi())}
         focusable
         captureKeys={KEYS}
         onKeyDown={onKeyDown}
