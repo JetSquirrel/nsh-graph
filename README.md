@@ -29,7 +29,7 @@ model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, cont
   when others are filtered out.
 - **Data**: pass `data`. Changes are diffed by id, so nodes keep their positions, pins and selection; new nodes
   start next to a neighbor. [Amazon Neptune](#amazon-neptune) query results (openCypher and Gremlin) convert
-  directly, and a small client queries Neptune over HTTPS with IAM (SigV4) signing. Past 20,000 nodes + edges, the
+  directly, and a small client queries Neptune over HTTPS with IAM (SigV4) signing. Past 8,000 nodes + edges, the
   view loads data a slice at a time (`GraphEngine.setDataAsync`), so the app keeps answering and graphs too large
   to load in one 2 s call still load: up to about 145,000 nodes + links with the Rust backend.
 - **Export**: `controller.toImage()` renders the whole graph to a PNG through `OffscreenCanvas`. It waits for a
@@ -144,6 +144,7 @@ graph.fit();  graph.zoomIn();  graph.zoomOut();  graph.setZoom(1.5);  graph.cent
 graph.select(id, { center: true });  graph.selectEdge(id);  graph.clearSelection();
 graph.selectNodes(ids, "add");  graph.selectAll();  graph.selectedIds();  graph.isSelected(id);  graph.fitSelection();
 graph.relayout();  graph.setPinned(id, true);  graph.isPinned(id);  graph.unpinAll();
+graph.setPositions([{ id, x: 120, y: -40, pinned: true }]);   // put a saved layout back (graph coordinates)
 graph.node(id);  graph.position(id);  graph.degree(id);  graph.neighbors(id);  graph.edgesOf(id);
 graph.groups();   // reactive
 graph.collapseGroup(id);  graph.expandGroup(id);  graph.toggleGroup(id);  graph.collapseAllGroups();  graph.expandAllGroups();
@@ -392,8 +393,8 @@ cargo test                      # the Rust crate on its own
 package the way an app does (`"dependencies": { "nsh-graph": { "path": ".." } }`), so it also builds the crate.
 
 To release: bump `version` in `Cargo.toml`, then `cargo publish` and tag the same version
-(`git tag v0.4.1 && git push --tags`), which is what `nsh add github:JetSquirrel/nsh-graph` installs. Apps update
-with `nsh upgrade nsh-graph`.
+(`git tag v0.5.0 && git push --tags`), which is what `nsh add github:JetSquirrel/nsh-graph` installs. Apps update
+with `nsh update nsh-graph`.
 
 ## Roadmap
 

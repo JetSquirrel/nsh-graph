@@ -6,7 +6,7 @@
 import { signal, OffscreenCanvas, Path2D, platform, type Accessor } from "nsh";
 import type { GraphEngine } from "./engine";
 import { renderGraph, type RenderTheme } from "./render";
-import type { GraphBounds, GraphGroup, GraphNode, ResolvedEdge, Selection } from "./types";
+import type { GraphBounds, GraphGroup, GraphNode, NodePlacement, ResolvedEdge, Selection } from "./types";
 
 export interface LegendEntry {
   /** The category (or group) name; "" for nodes without one. */
@@ -267,6 +267,17 @@ export class GraphController {
 
   unpinAll() {
     this.run((e) => e.unpinAll());
+  }
+
+  /**
+   * Moves nodes that are in the graph to the given graph coordinates, to put a saved layout back (`position(id)`
+   * and `isPinned(id)` read one). `pinned` true pins a node there and false releases it; left out, the node keeps
+   * the pin it has. While a large graph loads, this waits until it is shown, so it can follow the `data` change
+   * that brings the nodes.
+   */
+  setPositions(positions: Iterable<NodePlacement>) {
+    const list = [...positions];
+    this.run((e) => e.setPositions(list));
   }
 
   // ---- Inspection

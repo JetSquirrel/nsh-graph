@@ -29,6 +29,15 @@ export interface GraphNode<T = unknown> {
   data?: T;
 }
 
+/** Where to put a node that is in the graph (`GraphController.setPositions`), in graph coordinates. */
+export interface NodePlacement {
+  id: string;
+  x: number;
+  y: number;
+  /** True pins the node there, false releases it; left out, the node keeps the pin it has. */
+  pinned?: boolean;
+}
+
 /** An edge (a relationship) between two nodes. */
 export interface GraphEdge<T = unknown> {
   /** Unique within the graph. Defaults to `from->to#n`, n counting parallel edges. */
