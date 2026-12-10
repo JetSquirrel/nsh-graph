@@ -26,6 +26,7 @@ export {
 export { signRequest, type AwsCredentials, type SignOptions, type SignableRequest } from "./sigv4";
 export type {
   GraphNode,
+  NodePlacement,
   GraphEdge,
   GraphData,
   ResolvedEdge,

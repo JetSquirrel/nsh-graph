@@ -39,6 +39,26 @@ describe("loading a large graph in the view", () => {
   }, 60_000);
 });
 
+describe("putting a layout back with the controller", () => {
+  test("setPositions straight after the data places nodes the data brings", async () => {
+    const app = await open("./fixtures/Placed.tsx", { width: 800, height: 600 });
+    await app.waitFor("id:graph");
+    await app.press("id:open-small");
+    await app.wait(500);
+    await app.press("id:read-small");
+    await app.waitFor("text:n1 -40,80 pinned; last 320,640 pinned");
+  });
+
+  test("on a graph that loads in slices it waits until the graph is shown", async () => {
+    const app = await open("./fixtures/Placed.tsx", { width: 800, height: 600 });
+    await app.waitFor("id:graph");
+    await app.press("id:open-big"); // 6,000 nodes + 5,999 edges: past 8,000, so the load is under way
+    await app.wait(4000);
+    await app.press("id:read-big");
+    await app.waitFor("text:n1 -40,80 pinned; last 320,640 pinned", { timeout: 20_000 });
+  }, 60_000);
+});
+
 /** A context that records the colors strokes are drawn with. */
 function strokes() {
   const seen = new Set<string>();

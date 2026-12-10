@@ -41,6 +41,7 @@ import type {
   HitTarget,
   LabelMode,
   LayoutKind,
+  NodePlacement,
   NodeSizing,
   ResolvedEdge,
   Selection,
@@ -1907,6 +1908,51 @@ export class GraphEngine<N = unknown, E = unknown> {
     }
     // A hidden member of a collapsed group is not in the layout; its pin goes over when it is drawn again.
     if (this.nodes[n.index] === n) this.sim.changed(n.index);
+    this.dirty = true;
+  }
+
+  /**
+   * Moves nodes of the data to the given graph coordinates: a saved layout put back. `pinned` true pins a node
+   * there and false releases it; left out, a pinned node stays pinned, at the new place. Ids the graph does not
+   * have and coordinates that are not finite are skipped. With the force layout, placing every drawn node stops
+   * the layout (the nodes are where they were asked to be), and placing some reheats it gently so the rest
+   * make room; the other layouts put an unpinned node back the next time they run.
+   */
+  setPositions(positions: Iterable<NodePlacement>) {
+    let moved = 0;
+    for (const p of positions) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      const n = this.model.get(p.id) ?? this.byId.get(p.id);
+      if (!n) continue;
+      const drawn = this.nodes[n.index] === n;
+      // A node being dragged follows the pointer.
+      if (drawn && this.dragIndices.has(n.index)) continue;
+      n.x = p.x;
+      n.y = p.y;
+      if (p.pinned === false) {
+        n.fx = n.fy = null;
+      } else if (p.pinned === true || n.fx !== null || n.fy !== null) {
+        n.fx = p.x;
+        n.fy = p.y;
+      }
+      // A hidden member of a collapsed group is not in the layout; its place goes over when it is drawn again.
+      if (!drawn) continue;
+      if (this.tween) this.tween.from[n.index] = this.tween.to[n.index] = { x: p.x, y: p.y };
+      this.sim.changed(n.index);
+      moved++;
+    }
+    if (moved === 0) return;
+    if (this.options.layout === "force") {
+      if (moved >= this.nodes.length) {
+        // The whole layout was given: nothing carries on from the one before.
+        for (const n of this.nodes) n.vx = n.vy = 0;
+        this.sim.changedAll(true);
+        this.sim.stop();
+      } else {
+        this.sim.reheat(0.3);
+      }
+    }
+    this.geometryVersion++;
     this.dirty = true;
   }
 

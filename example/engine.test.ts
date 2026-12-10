@@ -84,6 +84,49 @@ describe("simulation", () => {
     expect(engine.position("n2")).toEqual({ x: 300, y: -200 });
     expect(engine.isPinned("n2")).toBe(true);
   });
+
+  test("setPositions moves nodes already in the graph and stops the layout when it places them all", () => {
+    const engine = sized();
+    engine.setData(chain(4));
+    settle(engine);
+    const saved = engine.nodeIds().map((id, i) => ({ id, x: i * 50, y: -i * 20, pinned: i === 3 }));
+    engine.setPositions([...saved, { id: "missing", x: 1, y: 1 }, { id: "n0", x: NaN, y: 0 }]);
+    settle(engine);
+    for (const p of saved) expect(engine.position(p.id)).toEqual({ x: p.x, y: p.y });
+    expect(engine.isPinned("n3")).toBe(true);
+    expect(engine.isPinned("n0")).toBe(false);
+  });
+
+  test("setPositions keeps a pin at the new place, releases one when asked, and lets the rest make room", () => {
+    const engine = sized();
+    const data = chain(5);
+    data.nodes[1] = { ...data.nodes[1], pinned: true, x: 0, y: 0 };
+    engine.setData(data);
+    settle(engine);
+    const before = engine.position("n4")!;
+    engine.setPositions([{ id: "n1", x: 400, y: 300 }]);
+    settle(engine);
+    expect(engine.position("n1")).toEqual({ x: 400, y: 300 });
+    expect(engine.isPinned("n1")).toBe(true);
+    expect(engine.position("n4")).not.toEqual(before);
+    engine.setPositions([{ id: "n1", x: 10, y: 10, pinned: false }]);
+    expect(engine.isPinned("n1")).toBe(false);
+  });
+
+  test("setPositions holds under the other layouts only for pinned nodes", () => {
+    const engine = sized({ layout: "grid" });
+    engine.setData({ nodes: ["a", "b", "c", "d"].map((id) => ({ id })), edges: [] });
+    const grid = engine.position("a")!;
+    engine.setPositions([
+      { id: "a", x: 900, y: 900 },
+      { id: "b", x: -900, y: -900, pinned: true },
+    ]);
+    expect(engine.position("a")).toEqual({ x: 900, y: 900 });
+    engine.relayout();
+    settle(engine);
+    expect(engine.position("a")).toEqual(grid);
+    expect(engine.position("b")).toEqual({ x: -900, y: -900 });
+  });
 });
 
 describe("data", () => {

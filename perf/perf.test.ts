@@ -248,6 +248,20 @@ describe("the Rust layout keeping its state", () => {
     frames(5);
     check("pins");
 
+    // Some nodes put somewhere (one pinned there): the rest make room. Then all of them: the layout stops.
+    both((e) => e.setPositions([{ id: e.nodes[5].id, x: 260, y: -140 }, { id: e.nodes[9].id, x: -300, y: 80, pinned: true }]));
+    frames(8);
+    check("placing some");
+    expect(kept.nodes[9].x).toBe(-300);
+    both((e) => e.setPositions(e.nodes.map((n, i) => ({ id: n.id, x: (i % 9) * 60, y: Math.floor(i / 9) * 60, pinned: false }))));
+    frames(5);
+    check("placing all");
+    expect(kept.nodes[10].x).toBe(60);
+    expect(kept.sim.running).toBe(false);
+    both((e) => e.relayout());
+    frames(10);
+    check("after placing");
+
     both((e) => e.setOptions({ nodeSizing: { kind: "fixed", radius: 12 } }));
     frames(10);
     check("sizing");

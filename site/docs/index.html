@@ -402,7 +402,7 @@ nsh add github:JetSquirrel/nsh-graph <span class="c"># or directly from GitHub</
         <h3>Incremental updates &amp; large graphs</h3>
         <ul class="list">
           <li><b><code>mergeGraphData(current, incoming)</code></b> unions nodes and edges by id (preserving existing node fields when merging partial stand-ins) so expanding neighborhoods never jumps the layout.</li>
-          <li><b>Chunked async loading:</b> Past 20,000 nodes + edges, <code>GraphView</code> automatically loads data in slices via <code>GraphEngine.setDataAsync</code> so the app stays responsive — scaling up to ~145,000 nodes + links with the Rust backend.</li>
+          <li><b>Chunked async loading:</b> Past 8,000 nodes + edges, <code>GraphView</code> automatically loads data in slices via <code>GraphEngine.setDataAsync</code> so the app stays responsive — scaling up to ~145,000 nodes + links with the Rust backend.</li>
           <li><b>Color-blind-safe palette:</b> Eight fixed hues are assigned in first-seen order and never recycled. Categories past the eighth share a neutral gray, and removing a category never shifts other colors.</li>
         </ul>
         <div class="palette-grid" aria-label="Categorical palette">
@@ -549,6 +549,7 @@ graph.<span class="t">selectAll</span>();  graph.<span class="t">selectedIds</sp
 
 <span class="c">// Layout &amp; pinning</span>
 graph.<span class="t">relayout</span>();  graph.<span class="t">setPinned</span>(id, <span class="k">true</span>);  graph.<span class="t">isPinned</span>(id);  graph.<span class="t">unpinAll</span>();
+graph.<span class="t">setPositions</span>([{ id, x: 120, y: -40, pinned: <span class="k">true</span> }]);   <span class="c">// put a saved layout back (graph coordinates)</span>
 
 <span class="c">// Inspection</span>
 graph.<span class="t">node</span>(id);  graph.<span class="t">position</span>(id);  graph.<span class="t">degree</span>(id);  graph.<span class="t">neighbors</span>(id);  graph.<span class="t">edgesOf</span>(id);
