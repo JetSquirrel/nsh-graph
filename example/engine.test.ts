@@ -129,6 +129,109 @@ describe("simulation", () => {
   });
 });
 
+describe("hidden nodes", () => {
+  const hide = (data: GraphData, ids: string[]): GraphData => ({
+    nodes: data.nodes.map((n) => (ids.includes(n.id) ? { ...n, hidden: true } : n)),
+    edges: data.edges,
+  });
+
+  test("are not drawn, nor their edges, and come back where they were, pinned", () => {
+    const engine = sized();
+    const data = chain(5);
+    engine.setData(data);
+    settle(engine);
+    engine.setPositions([{ id: "n2", x: 333, y: -111, pinned: true }]);
+    settle(engine);
+
+    engine.setData(hide(data, ["n2"]));
+    expect(engine.nodes.map((n) => n.id)).toEqual(["n0", "n1", "n3", "n4"]);
+    expect(engine.edges.length).toBe(2); // n0-n1 and n3-n4: the two to and from n2 are not drawn
+    expect(engine.nodeCount).toBe(5);
+    expect(engine.position("n2")).toEqual({ x: 333, y: -111 });
+    expect(engine.isPinned("n2")).toBe(true);
+    expect(engine.hitTest(...Object.values(engine.graphToScreen(333, -111)) as [number, number])).toEqual({ kind: "background" });
+    settle(engine);
+
+    engine.setData(data);
+    expect(engine.nodes.length).toBe(5);
+    expect(engine.edges.length).toBe(4);
+    settle(engine);
+    expect(engine.position("n2")).toEqual({ x: 333, y: -111 });
+    expect(engine.isPinned("n2")).toBe(true);
+  });
+
+  test("an unpinned node comes back near where it was, and the layout only makes room", () => {
+    const engine = sized();
+    const data = chain(8);
+    engine.setData(data);
+    settle(engine);
+    const before = engine.position("n7")!;
+    engine.setData(hide(data, ["n7"]));
+    settle(engine);
+    engine.setData(data);
+    expect(engine.position("n7")).toEqual(before); // where it was, not placed next to a neighbor
+    expect(engine.sim.alpha).toBeLessThanOrEqual(0.3);
+  });
+
+  test("can be placed and pinned while hidden, and are let go from the selection", () => {
+    const engine = sized();
+    const data = chain(4);
+    engine.setData(data);
+    settle(engine);
+    engine.selectNodes(["n1", "n3"]);
+    engine.setData(hide(data, ["n3"]));
+    expect(engine.isSelected("n1")).toBe(true);
+    expect(engine.isSelected("n3")).toBe(false);
+    engine.selectNodes(["n3"], "add");
+    expect(engine.isSelected("n3")).toBe(false);
+
+    engine.setPositions([{ id: "n3", x: -50, y: 70, pinned: true }]);
+    expect(engine.position("n3")).toEqual({ x: -50, y: 70 });
+    engine.setData(data);
+    settle(engine);
+    expect(engine.position("n3")).toEqual({ x: -50, y: 70 });
+  });
+
+  test("a node hidden from the start is placed when it is first shown, and cannot be pinned before", () => {
+    const engine = sized();
+    const data = chain(3);
+    engine.setData(hide(data, ["n2"]));
+    expect(engine.position("n2")).toBeUndefined();
+    engine.setPinned("n2", true);
+    expect(engine.isPinned("n2")).toBe(false);
+    engine.setData(data);
+    const p = engine.position("n2")!;
+    expect(Number.isFinite(p.x) && Number.isFinite(p.y)).toBe(true);
+  });
+
+  test("keep their category's color but are not counted in the legend", () => {
+    const engine = sized({ colorBy: "category" });
+    const data: GraphData = {
+      nodes: [{ id: "a", category: "A" }, { id: "b", category: "B" }, { id: "c", category: "B" }, { id: "d", category: "C" }],
+      edges: [],
+    };
+    engine.setData(data);
+    const colors = new Map(engine.legend(PALETTE_LIGHT).map((e) => [e.key, e.color]));
+    engine.setData(hide(data, ["b", "c"]));
+    const legend = engine.legend(PALETTE_LIGHT);
+    expect(legend.map((e) => e.key).sort()).toEqual(["A", "C"]);
+    for (const e of legend) expect(e.color).toBe(colors.get(e.key));
+  });
+
+  test("are not part of a collapsed group's super node", () => {
+    const engine = sized();
+    const data: GraphData = {
+      nodes: [{ id: "a", group: "g" }, { id: "b", group: "g" }, { id: "c", group: "g" }, { id: "x" }],
+      edges: [{ from: "a", to: "x" }, { from: "c", to: "x" }],
+    };
+    engine.setData(hide(data, ["c"]));
+    engine.setGroupsCollapsed(["g"], true);
+    const superNode = engine.nodes.find((n) => n.superOf === "g")!;
+    expect(superNode.members).toBe(2);
+    expect(engine.edges.length).toBe(1); // a-x only: c-x is not drawn
+  });
+});
+
 describe("data", () => {
   test("keeps positions by id and places new nodes next to a neighbor", () => {
     const engine = sized();

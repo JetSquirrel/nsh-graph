@@ -22,6 +22,12 @@ export interface GraphNode<T = unknown> {
   size?: number;
   /** Keeps the node where it is: the layout does not move it. */
   pinned?: boolean;
+  /**
+   * Leaves the node out of the drawing (with its edges) but keeps it in the graph: shown again, it comes back
+   * where it was, pinned if it was. `position(id)` and `isPinned(id)` still answer for it, and its category keeps
+   * its color. It cannot be selected, and the legend does not count it.
+   */
+  hidden?: boolean;
   /** A starting position in graph coordinates. Without one, the node starts next to a neighbor. */
   x?: number;
   y?: number;

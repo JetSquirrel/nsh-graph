@@ -262,6 +262,18 @@ describe("the Rust layout keeping its state", () => {
     frames(10);
     check("after placing");
 
+    // Hide a pinned node and an unpinned one, then show them again: they come back where they were.
+    both((e) => e.setPinned(e.nodes[4].id, true));
+    const hiddenIds = [kept.nodes[4].id, kept.nodes[6].id];
+    const hiding = { nodes: data.nodes.map((n) => (hiddenIds.includes(n.id) ? { ...n, hidden: true } : n)), edges: data.edges };
+    both((e) => e.setData(hiding));
+    frames(10);
+    check("hidden");
+    both((e) => e.setData(data));
+    frames(10);
+    check("shown again");
+    both((e) => e.unpinAll());
+
     both((e) => e.setOptions({ nodeSizing: { kind: "fixed", radius: 12 } }));
     frames(10);
     check("sizing");

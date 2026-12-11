@@ -153,6 +153,8 @@ export interface StagedProjection<N, E> {
   customEdges: number[];
   bundleCount: number;
   added: number;
+  /** Drawn nodes that were not drawn before but have a place: hidden ones shown again. */
+  returned: number;
   removed: number;
   supers: Map<string, EngineNode<N>>;
   anchors: Map<string, Pt>;
@@ -276,6 +278,8 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
   const hidden = new Map<string, StagedModelNode<N>[]>();
   for (const m of modelNodes) {
     if ((++work & chunkMask) === 0) yield;
+    // A hidden node is not drawn, nor counted in a collapsed group's super node.
+    if (m.node.hidden === true) continue;
     if (m.group !== null && collapsed.has(m.group)) {
       const list = hidden.get(m.group);
       if (list) list.push(m);
@@ -347,14 +351,22 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     superIndexByGroup.set(g, idx);
   }
 
+  // New to the drawing: placed for the first time (`added`), or coming back where it was (`returned`).
   let added = 0;
-  for (const d of drawn) if (!previousById.has(d.id)) added++;
+  let returned = 0;
+  for (const d of drawn) {
+    if (previousById.has(d.id)) continue;
+    if (Number.isNaN(d.x) || Number.isNaN(d.y)) added++;
+    else returned++;
+  }
   let removed = 0;
   for (const id of previousById.keys()) if (!byId.has(id)) removed++;
   yield;
 
+  /** Where a node of the data is drawn; -1 for a hidden one. */
   const slotIndex = (id: string): number => {
     const m = model.get(id)!;
+    if (m.node.hidden === true) return -1;
     if (m.group !== null && collapsed.has(m.group)) return superIndexByGroup.get(m.group)!;
     return drawnIndexByModelId.get(id)!;
   };
@@ -373,6 +385,7 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     const edge = modelEdges.get(k);
     const si = slotIndex(edge.from);
     const ti = slotIndex(edge.to);
+    if (si < 0 || ti < 0) continue; // to or from a hidden node
     const touchesGroup = drawn[si].superOf !== null || drawn[ti].superOf !== null;
     if (touchesGroup && si === ti) continue; // inside a collapsed group
     if (touchesGroup) {
@@ -466,6 +479,7 @@ export function* projectDrawnGraphSteps<N, E>(input: ProjectInput<N, E>): Genera
     customEdges,
     bundleCount,
     added,
+    returned,
     removed,
     supers,
     anchors,

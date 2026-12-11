@@ -669,14 +669,18 @@ export class GraphEngine<N = unknown, E = unknown> {
     } else if (this.selected?.kind === "group") {
       if (!proj.supers.has(this.selected.id)) this.setSelected(null);
     } else if (this.selected) {
-      const kept = [...this.selectedNodes].filter((id) => model.has(id));
+      const kept = [...this.selectedNodes].filter((id) => {
+        const m = model.get(id);
+        return m !== undefined && m.node.hidden !== true;
+      });
       if (kept.length !== this.selectedNodes.size) this.commitNodes(kept);
     }
 
     this.prepareColors();
     const first = !this.loaded;
     this.loaded = this.loaded || nodes.length > 0;
-    if (first || proj.added > 0 || proj.removed > 0) {
+    // Nodes shown again come back where they were: the layout only makes room, as when nodes go.
+    if (first || proj.added > 0 || proj.returned > 0 || proj.removed > 0) {
       this.runLayout(first ? 1 : alpha ?? (proj.added > 0 ? 0.6 : 0.3), first);
     }
     this.geometryVersion++;
@@ -821,6 +825,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     const n = this.byId.get(id);
     if (n) return n.index;
     const m = this.model.get(id);
+    if (m && m.node.hidden === true) return -1;
     if (m && m.group !== null) return this.supers.get(m.group)?.index ?? -1;
     return -1;
   }
@@ -1503,7 +1508,7 @@ export class GraphEngine<N = unknown, E = unknown> {
    * replacing the selection (`null` clears).
    */
   setSelected(sel: SelectionTarget | null) {
-    if (sel && sel.kind === "node") return this.commitNodes(this.model.has(sel.id) ? [sel.id] : []);
+    if (sel && sel.kind === "node") return this.commitNodes(this.selectable(sel.id) ? [sel.id] : []);
     let next: { kind: "edge" | "group" | "bundle"; id: string } | null = null;
     if (sel) {
       if (sel.kind === "group") {
@@ -1539,12 +1544,18 @@ export class GraphEngine<N = unknown, E = unknown> {
   selectNodes(ids: Iterable<string>, mode: "replace" | "add" | "remove" | "toggle" = "replace") {
     const next = new Set(mode === "replace" ? [] : this.selectedNodes);
     for (const id of ids) {
-      if (!this.model.has(id)) continue;
+      if (!this.selectable(id)) continue;
       const had = next.delete(id);
       if (mode === "remove" || (mode === "toggle" && had)) continue;
       next.add(id); // last: the primary one
     }
     this.commitNodes([...next]);
+  }
+
+  /** Whether `id` is a node of the data that can be selected: one that is not hidden. */
+  private selectable(id: string): boolean {
+    const m = this.model.get(id);
+    return m !== undefined && m.node.hidden !== true;
   }
 
   /** Whether the node is selected (the primary one or another). */
@@ -1898,6 +1909,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   setPinned(id: string, pinned: boolean) {
     const n = this.model.get(id) ?? this.byId.get(id);
     if (!n) return;
+    // A hidden node that was never drawn has no place to pin it at.
+    if (pinned && (Number.isNaN(n.x) || Number.isNaN(n.y))) return;
     if (pinned) {
       n.fx = n.x;
       n.fy = n.y;
@@ -1978,8 +1991,13 @@ export class GraphEngine<N = unknown, E = unknown> {
     return this.byId.get(id);
   }
 
-  /** Where a node is drawn: for a member of a collapsed group, where its super node is. */
+  /**
+   * Where a node is drawn: for a member of a collapsed group, where its super node is; for a hidden node, where
+   * it will come back (undefined when it has not been drawn yet).
+   */
   position(id: string): Pt | undefined {
+    const m = this.model.get(id);
+    if (m && m.node.hidden === true) return Number.isNaN(m.x) || Number.isNaN(m.y) ? undefined : { x: m.x, y: m.y };
     const n = this.nodes[this.drawnIndex(id)];
     return n ? { x: n.x, y: n.y } : undefined;
   }
@@ -2125,7 +2143,7 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   /**
    * The categories (or groups) shown, in palette order, with their colors and node counts. Members of
-   * collapsed groups count. With `colorBy: "group"`, custom `setGroupLabel` captions are used as `key`. When every
+   * collapsed groups count; hidden nodes do not. With `colorBy: "group"`, custom `setGroupLabel` captions are used as `key`. When every
    * node of an entry has the same color of its own (`node.color`), that is its color, since that is what is drawn.
    */
   legend(palette: readonly string[], other = OTHER): { key: string; color: string; count: number }[] {
@@ -2135,6 +2153,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     const byGroup = this.options.colorBy === "group";
     this.slots.setCapacity(palette.length);
     for (const n of this.modelNodes) {
+      if (n.node.hidden === true) continue;
       const rawKey = this.colorKey(n);
       let entry = counts.get(rawKey);
       if (!entry) {
