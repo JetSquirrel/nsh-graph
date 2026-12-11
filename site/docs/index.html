@@ -377,6 +377,7 @@ nsh add github:JetSquirrel/nsh-graph <span class="c"># or directly from GitHub</
   color?: <span class="t">string</span>;   <span class="c">// CSS color overriding the palette</span>
   size?: <span class="t">number</span>;    <span class="c">// radius in points overriding nodeSizing</span>
   pinned?: <span class="t">boolean</span>; <span class="c">// keeps the node fixed during layout</span>
+  hidden?: <span class="t">boolean</span>; <span class="c">// not drawn, but keeps its place and pin for when it is shown again</span>
   x?: <span class="t">number</span>;       <span class="c">// optional starting coordinates</span>
   y?: <span class="t">number</span>;
   data?: T;         <span class="c">// host payload, untouched by the view</span>

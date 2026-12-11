@@ -102,6 +102,7 @@ interface GraphNode<T> {
   color?: string;     // overrides the palette
   size?: number;      // radius in points, overrides nodeSizing
   pinned?: boolean;
+  hidden?: boolean;   // not drawn, but keeps its place and pin for when it is shown again
   x?: number; y?: number;  // starting position
   data?: T;           // your payload
 }
