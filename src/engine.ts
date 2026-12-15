@@ -27,7 +27,8 @@ import { nativeBackend, type NativeBackend, type NativeGraphPainter } from "./na
 import { OTHER, SlotAssigner, naturalCompare } from "./palette";
 import { DrawnEdges, ModelEdges, emptyEdges, emptyModelEdges, madeEdgeId } from "./edges";
 import { pivotLayout } from "./pivot";
-import { ForceSimulation, lcg, phyllotaxis, type SimNode } from "./simulation";
+import { DEFAULT_FORCE, ForceSimulation, lcg, phyllotaxis, type SimNode } from "./simulation";
+import { isStandIn, markStandIn } from "./standins";
 import type {
   ColorBy,
   ForceConfig,
@@ -321,6 +322,9 @@ export class GraphEngine<N = unknown, E = unknown> {
   private pendingSliceMs = LOAD_SLICE_MS;
   private loadRun: Promise<void> | null = null;
   private afterLoad: { onLoaded: () => void; onCancelled?: () => void }[] = [];
+  /** Set while a commit reconciles the selection: its events wait in `heldEvents` until the load is over. */
+  private committing = false;
+  private heldEvents = { selection: false, hover: false };
   /** Bumped when radii or drawn edges change; tracked per painter via `painterStates`. */
   private radiiVersion = 0;
   private edgesVersion = 0;
@@ -359,6 +363,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.loadSteps_ = null;
     this.pendingData = null;
     drain(this.loadSteps(data));
+    this.emitHeld();
     this.flushAfterLoad();
   }
 
@@ -374,12 +379,21 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.pendingSliceMs = sliceMs;
     // Immediately abort any superseded in-flight generator (live state is untouched).
     if (this.loadSteps_) this.loadSteps_ = null;
-    if (!this.loadRun) {
-      this.loadRun = this.runLoads().finally(() => {
-        this.loadRun = null;
-      });
-    }
+    if (!this.loadRun) this.loadRun = this.runAllLoads();
     return this.loadRun;
+  }
+
+  /**
+   * Runs loads until none waits. Data can be given after `runLoads` took its last look (by a `whenLoaded` callback,
+   * or before the promise settles), so it looks again in the same turn as it lets go of `loadRun`.
+   */
+  private async runAllLoads() {
+    try {
+      do await this.runLoads();
+      while (this.pendingData);
+    } finally {
+      this.loadRun = null;
+    }
   }
 
   /** Cancels any in-flight or queued `setDataAsync` load and notifies or drops pending `whenLoaded` callbacks. */
@@ -426,6 +440,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       this.pendingData = null;
       this.loadSteps_ = null;
       drain(this.loadSteps(data));
+      this.emitHeld();
       this.flushAfterLoad();
       return;
     }
@@ -433,7 +448,19 @@ export class GraphEngine<N = unknown, E = unknown> {
     if (!g) return;
     this.loadSteps_ = null;
     drain(g);
+    this.emitHeld();
     this.flushAfterLoad();
+  }
+
+  /**
+   * Reports what a commit changed, once its load is over: a handler may change the data or the options, which
+   * must not happen inside the commit (nor inside the generator running it).
+   */
+  private emitHeld() {
+    const { selection, hover } = this.heldEvents;
+    this.heldEvents = { selection: false, hover: false };
+    if (selection) this.onEvent?.({ type: "selection", selection: this.selection() });
+    if (hover && this.hovered === null) this.onEvent?.({ type: "hover", target: null });
   }
 
   private flushAfterLoad() {
@@ -462,6 +489,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       } finally {
         if (this.loadSteps_ === g) this.loadSteps_ = null;
       }
+      this.emitHeld();
     }
     this.flushAfterLoad();
   }
@@ -542,6 +570,7 @@ export class GraphEngine<N = unknown, E = unknown> {
         alpha,
       ),
     );
+    this.emitHeld();
   }
 
   private *stageAndCommit(stagedModel: StagedModel<N, E>, alpha: number | null): Generator<void, void, void> {
@@ -574,8 +603,49 @@ export class GraphEngine<N = unknown, E = unknown> {
       modelNodes[i] = m.ref;
     }
 
+    const sameNodes = proj.added === 0 && proj.returned === 0 && proj.removed === 0;
+    const relinked = sameNodes && !(yield* this.sameLinksSteps(proj));
+
     // Single synchronous atomic commit: no yields past this point.
-    this.commitStaged(stagedModel, model, modelNodes, proj, hubDegree, maxDegree, alpha);
+    this.commitStaged(stagedModel, model, modelNodes, proj, hubDegree, maxDegree, alpha, relinked);
+  }
+
+  /**
+   * Whether `proj`, which draws the same nodes as now, joins the same ones: the same edges by their ends and
+   * direction, in any order (a query repeated may give its rows in another).
+   */
+  private *sameLinksSteps(proj: StagedProjection<N, E>): Generator<void, boolean, void> {
+    const { source, target, length: m } = this.drawnEdges;
+    const next = proj.edges;
+    if (next.length !== m) return false;
+    const n = proj.drawn.length;
+    // Where each node drawn now is drawn next.
+    const to = new Uint32Array(n);
+    let work = 0;
+    for (let i = 0; i < n; i++) {
+      if ((++work & CHUNK_MASK) === 0) yield;
+      to[proj.drawn[i].ref.index] = i;
+    }
+    let k = 0;
+    while (k < m && to[source[k]] === next.source[k] && to[target[k]] === next.target[k]) {
+      k++;
+      if ((++work & CHUNK_MASK) === 0) yield;
+    }
+    if (k === m) return true;
+    const count = new Map<number, number>();
+    for (let i = k; i < m; i++) {
+      if ((++work & CHUNK_MASK) === 0) yield;
+      const key = to[source[i]] * n + to[target[i]];
+      count.set(key, (count.get(key) ?? 0) + 1);
+    }
+    for (let i = k; i < m; i++) {
+      if ((++work & CHUNK_MASK) === 0) yield;
+      const key = next.source[i] * n + next.target[i];
+      const left = count.get(key) ?? 0;
+      if (left === 0) return false;
+      count.set(key, left - 1);
+    }
+    return true;
   }
 
   private commitStaged(
@@ -586,12 +656,15 @@ export class GraphEngine<N = unknown, E = unknown> {
     hubDegree: number,
     maxDegree: number,
     alpha: number | null,
+    relinked: boolean,
   ) {
-    // Cleanly cancel any in-progress drag BEFORE committing / sending pins to `sim.setGraph`, so
-    // `sim.alphaTarget` resets to 0 and non-sticky dragged nodes do not stay permanently pinned.
-    this.cancelDrag();
+    // A drag goes on in the new graph. Its temporary pins are let go first, so the data's own apply as usual.
+    const drag = this.suspendDrag();
     this.marquee = null;
     this.marqueeBase = null;
+    // A layout on its way goes on too when nothing it depends on changed (else it runs again, below).
+    const tween = this.tween;
+    const tweened = tween ? new Map(this.nodes.map((n, i) => [n, { from: tween.from[i], to: tween.to[i] }])) : null;
     this.tween = null;
 
     // Update model nodes (including hidden members of collapsed groups).
@@ -610,7 +683,8 @@ export class GraphEngine<N = unknown, E = unknown> {
       const d = proj.drawn[i];
       const ref = d.ref;
       ref.index = d.index;
-      ref.node = d.node;
+      // A group may have been renamed since its super node was staged.
+      ref.node = d.superOf === null ? d.node : { ...d.node, caption: this.groupLabel(d.superOf) };
       ref.group = d.group;
       ref.category = d.category;
       ref.superOf = d.superOf;
@@ -621,7 +695,9 @@ export class GraphEngine<N = unknown, E = unknown> {
         ref.x = d.x;
         ref.y = d.y;
       }
-      if (ref.node.pinned === true) {
+      // The data's pin applies when the data is given (and to a node drawn for the first time); a group collapsing
+      // does not put back one the user released.
+      if (ref.node.pinned === true && (alpha === null || !ref.pinnedByData)) {
         ref.fx = ref.x;
         ref.fy = ref.y;
         ref.pinnedByData = true;
@@ -659,11 +735,13 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.radiiVersion++;
     this.edgesVersion++;
 
+    this.resumeDrag(drag);
     this.sim.setGraph(nodes, proj.ends);
 
     // Clear hover (notifying listeners) and reconcile selection.
-    const hadHover = this.hovered !== null;
+    if (this.hovered !== null) this.heldEvents.hover = true;
     this.hovered = null;
+    this.committing = true;
     if (this.selected?.kind === "edge" || this.selected?.kind === "bundle") {
       if (proj.edges.indexOf(this.selected.id) < 0) this.setSelected(null);
     } else if (this.selected?.kind === "group") {
@@ -675,13 +753,18 @@ export class GraphEngine<N = unknown, E = unknown> {
       });
       if (kept.length !== this.selectedNodes.size) this.commitNodes(kept);
     }
+    this.committing = false;
 
     this.prepareColors();
     const first = !this.loaded;
     this.loaded = this.loaded || nodes.length > 0;
     // Nodes shown again come back where they were: the layout only makes room, as when nodes go.
-    if (first || proj.added > 0 || proj.returned > 0 || proj.removed > 0) {
+    if (first || relinked || proj.added > 0 || proj.returned > 0 || proj.removed > 0) {
       this.runLayout(first ? 1 : alpha ?? (proj.added > 0 ? 0.6 : 0.3), first);
+    } else if (tween && tweened) {
+      const ways = nodes.map((n) => tweened.get(n)!);
+      this.tween = { from: ways.map((w) => w.from), to: ways.map((w) => w.to), start: tween.start };
+      for (const n of nodes) if (n.fx !== null || n.fy !== null) this.stayInTween(n);
     }
     this.geometryVersion++;
     this.dirty = true;
@@ -689,10 +772,6 @@ export class GraphEngine<N = unknown, E = unknown> {
     if (this._painter !== null && proj.packedEdges !== null) {
       this._painter.setEdges(proj.packedEdges);
       this.getPainterState(this._painter).edgesVersion = this.edgesVersion;
-    }
-
-    if (hadHover) {
-      this.onEvent?.({ type: "hover", target: null });
     }
   }
 
@@ -962,15 +1041,16 @@ export class GraphEngine<N = unknown, E = unknown> {
 
     let forceChanged = false;
     if (options.force) {
+      // `force` replaces the settings given before: one left out goes back to its default.
       const cur = this.sim.config;
-      for (const key of Object.keys(options.force) as (keyof ForceConfig)[]) {
-        const v = options.force[key];
-        if (v !== undefined && v !== cur[key]) {
-          forceChanged = true;
-          break;
-        }
+      const changes: Partial<ForceConfig> = {};
+      for (const key of Object.keys(DEFAULT_FORCE) as (keyof ForceConfig)[]) {
+        const v = options.force[key] ?? DEFAULT_FORCE[key];
+        if (v === cur[key]) continue;
+        changes[key] = v;
+        forceChanged = true;
       }
-      if (forceChanged) this.sim.setConfig(options.force);
+      if (forceChanged) this.sim.setConfig(changes);
     }
 
     const sizingChanged = options.nodeSizing !== undefined && !sameNodeSizing(options.nodeSizing, prev.nodeSizing);
@@ -1576,6 +1656,10 @@ export class GraphEngine<N = unknown, E = unknown> {
 
   private changedSelection() {
     this.dirty = true;
+    if (this.committing) {
+      this.heldEvents.selection = true;
+      return;
+    }
     this.onEvent?.({ type: "selection", selection: this.selection() });
   }
 
@@ -1860,6 +1944,8 @@ export class GraphEngine<N = unknown, E = unknown> {
     const n = this.nodes[this.dragging];
     this.releaseDragPins(!this.options.stickyDrag);
     if (n) this.draggedChanged();
+    // Dropped while a layout is on its way: they stay where they were dropped.
+    for (const i of this.dragIndices) if (this.nodes[i]) this.stayInTween(this.nodes[i]);
     this.dragging = -1;
     this.sim.alphaTarget = 0;
     this.dragGroup = [];
@@ -1869,15 +1955,59 @@ export class GraphEngine<N = unknown, E = unknown> {
     this.dirty = true;
   }
 
-  /** Cancels an active drag cleanly during a graph rebuild (without touching `sim.changed` before `setGraph`). */
-  private cancelDrag() {
-    if (this.dragging < 0 && this.dragGroup.length === 0) return;
-    this.releaseDragPins(!this.options.stickyDrag);
+  /**
+   * Takes an active drag off the graph about to be replaced, by node rather than by index, and lets go of the pins
+   * it made; `resumeDrag` puts it on the new one. Null when nothing is dragged.
+   */
+  private suspendDrag(): { node: EngineNode<N>; with: { node: EngineNode<N>; dx: number; dy: number }[] } | null {
+    const node = this.nodes[this.dragging];
+    if (!node) return null;
+    const others = this.dragGroup.map((g) => ({ node: this.nodes[g.index], dx: g.dx, dy: g.dy }));
+    this.releaseDragPins(true);
     this.dragging = -1;
-    this.sim.alphaTarget = 0;
     this.dragGroup = [];
     this.dragIndices.clear();
     this.tempPinned.clear();
+    return { node, with: others };
+  }
+
+  /**
+   * Goes on with a suspended drag in the new graph, before `sim.setGraph` takes the pins. Nodes no longer drawn drop
+   * out of it, and without the one under the pointer it ends; where they are dropped, `stickyDrag` pins them.
+   */
+  private resumeDrag(drag: ReturnType<GraphEngine<N, E>["suspendDrag"]>) {
+    if (!drag) return;
+    const drawn = (n: EngineNode<N>) => this.nodes[n.index] === n;
+    const on = drawn(drag.node);
+    const hold = (n: EngineNode<N>): boolean => {
+      const wasPinned = n.fx !== null || n.fy !== null;
+      const held = on && drawn(n);
+      if (held) {
+        this.dragIndices.add(n.index);
+        if (!wasPinned) this.tempPinned.add(n.index);
+      }
+      if (held || this.options.stickyDrag) {
+        n.fx = n.x;
+        n.fy = n.y;
+      }
+      return wasPinned;
+    };
+    const wasPinned = hold(drag.node);
+    if (on) {
+      this.dragging = drag.node.index;
+      this.dragWasPinned = wasPinned;
+    } else {
+      this.sim.alphaTarget = 0;
+    }
+    for (const o of drag.with) {
+      const pinned = hold(o.node);
+      if (on && drawn(o.node)) this.dragGroup.push({ index: o.node.index, dx: o.dx, dy: o.dy, wasPinned: pinned });
+    }
+  }
+
+  /** Keeps a drawn node where it is while a layout animates the others. */
+  private stayInTween(n: EngineNode<N>) {
+    if (this.tween) this.tween.from[n.index] = this.tween.to[n.index] = { x: n.x, y: n.y };
   }
 
   private releaseDragPins(unpinUnsticky: boolean) {
@@ -1914,7 +2044,10 @@ export class GraphEngine<N = unknown, E = unknown> {
     if (pinned) {
       n.fx = n.x;
       n.fy = n.y;
-      if (this.nodes[n.index] === n) this.tempPinned.delete(n.index);
+      if (this.nodes[n.index] === n) {
+        this.tempPinned.delete(n.index);
+        this.stayInTween(n);
+      }
     } else {
       n.fx = n.fy = null;
       if (this.options.layout === "force") this.sim.reheat(0.3);
@@ -1950,7 +2083,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       }
       // A hidden member of a collapsed group is not in the layout; its place goes over when it is drawn again.
       if (!drawn) continue;
-      if (this.tween) this.tween.from[n.index] = this.tween.to[n.index] = { x: p.x, y: p.y };
+      this.stayInTween(n);
       this.sim.changed(n.index);
       moved++;
     }
@@ -2174,7 +2307,8 @@ export class GraphEngine<N = unknown, E = unknown> {
 
 /**
  * Merges `more` into `data`: nodes merge by id (defined fields in `more` win without clobbering existing
- * fields with `undefined`), edges with explicit `id` merge by id, and parallel id-less edges are preserved.
+ * fields with `undefined`, and a stand-in from `fromGremlin` / `fromOpenCypher` never wins over a node known
+ * already), edges with explicit `id` merge by id, and parallel id-less edges are preserved.
  */
 export function mergeGraphData<N, E>(data: GraphDataInput<N, E>, more: GraphDataInput<N, E>): GraphData<N, E> {
   const nodes = new Map<string, GraphNode<N>>();
@@ -2183,10 +2317,11 @@ export function mergeGraphData<N, E>(data: GraphDataInput<N, E>, more: GraphData
     const prev = nodes.get(n.id);
     if (!prev) {
       nodes.set(n.id, n);
-    } else {
+    } else if (!isStandIn(n) || isStandIn(prev)) {
       const merged: Record<string, unknown> = { ...prev };
       for (const [k, v] of Object.entries(n)) if (v !== undefined) merged[k] = v;
-      nodes.set(n.id, merged as unknown as GraphNode<N>);
+      const node = merged as unknown as GraphNode<N>;
+      nodes.set(n.id, isStandIn(n) ? markStandIn(node) : node);
     }
   }
   const edges = new Map<string, GraphEdge<E>>();

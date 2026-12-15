@@ -116,7 +116,7 @@ interface GraphEdge<T> { id?: string; from: string; to: string; caption?: string
 | `data` | (required) | `{ nodes, edges }`. Changes are merged by id. |
 | `controller` | | From `createGraphController()`. |
 | `layout` | `"force"` | `"force"`, `"hierarchical"`, `"circular"` or `"grid"`. |
-| `force` | | `linkDistance` 90, `charge` -320, `theta` 0.9, `collidePadding` 10, `gravity` 0.04, `groupStrength` 0.12, `velocityDecay` 0.4, `alphaDecay`, `alphaMin`, `chargeDistanceMax`. |
+| `force` | | `linkDistance` 90, `charge` -320, `theta` 0.9, `collidePadding` 10, `gravity` 0.04, `groupStrength` 0.12, `velocityDecay` 0.4, `alphaDecay`, `alphaMin`, `chargeDistanceMax`. One left out has its default. |
 | `hierarchical` | | `direction` (`down`/`up`/`right`/`left`), `layerGap` 110, `nodeGap` 70. |
 | `nodeSizing` | degree, 14–30 | `{ kind: "fixed", radius }` or `{ kind: "degree", min, max }`. |
 | `colorBy` | `"category"` | or `"group"`. |

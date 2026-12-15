@@ -16,6 +16,7 @@
  * Plain TypeScript: the client uses `fetch` and WebCrypto, which NSH, browsers and Node all have.
  */
 import { signRequest, type AwsCredentials } from "./sigv4";
+import { markStandIn } from "./standins";
 import type { GraphData, GraphEdge, GraphNode } from "./types";
 
 /** A Neptune node (openCypher) or vertex (Gremlin), as `GraphNode.data` holds it. */
@@ -128,11 +129,11 @@ class Collector {
     }
   }
 
-  /** A stand-in for a node the results only name: only the keys known, so merging it never hides more. */
+  /** A stand-in for a node the results only name: only the keys known, and marked, so merging never lets it win. */
   private stub(id: string, label: string | undefined) {
     if (this.nodes.has(id)) return;
     const category = label?.split("::")[0];
-    this.nodes.set(id, category ? { id, category } : { id });
+    this.nodes.set(id, markStandIn(category ? { id, category } : { id }));
     this.stubs.add(id);
   }
 
