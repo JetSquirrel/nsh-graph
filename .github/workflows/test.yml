@@ -1,0 +1,55 @@
+name: Test
+
+# The headless tests (engine, layouts, UI) and the Rust crate's own, on every pull request and on main.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NSH_VERSION: v0.9.0
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install NSH
+        run: |
+          # As in pages.yml: downloading the release fails now and then, so try a few times.
+          set -o pipefail
+          for attempt in 1 2 3 4; do
+            if curl -fsSL https://nsh.dev/install.sh | sh; then break; fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::Installing NSH failed 4 times"
+              exit 1
+            fi
+            echo "Installing NSH failed (attempt $attempt of 4); trying again in $((attempt * 15)) s"
+            sleep $((attempt * 15))
+          done
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Type check
+        run: nsh check example
+
+      - name: Test
+        run: nsh test example
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test
+        run: cargo test --locked
