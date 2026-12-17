@@ -40,6 +40,7 @@ export class GraphController {
   private engine: GraphEngine | null = null;
   private wake: () => void = () => {};
   private theme: () => RenderTheme | null = () => null;
+  private sync: () => void = () => {};
 
   private readonly selectionSignal = signal<Selection>(null);
   private readonly zoomSignal = signal(1);
@@ -67,10 +68,11 @@ export class GraphController {
   readonly settling: Accessor<boolean> = () => this.settlingSignal();
 
   /** @internal Called by `GraphView` when it mounts. */
-  _attach(engine: GraphEngine, wake: () => void, theme: () => RenderTheme | null) {
+  _attach(engine: GraphEngine, wake: () => void, theme: () => RenderTheme | null, sync: () => void) {
     this.engine = engine;
     this.wake = wake;
     this.theme = theme;
+    this.sync = sync;
   }
 
   /** @internal Called by `GraphView` when it unmounts. */
@@ -79,6 +81,7 @@ export class GraphController {
     this.engine = null;
     this.wake = () => {};
     this.theme = () => null;
+    this.sync = () => {};
   }
 
   /** @internal State `GraphView` reports after each frame. */
@@ -95,10 +98,16 @@ export class GraphController {
     return this.engine !== null;
   }
 
+  /** The engine with the view's latest props, also those set earlier in the event handler that is running. */
+  private current(): GraphEngine | null {
+    this.sync();
+    return this.engine;
+  }
+
   private run(fn: (engine: GraphEngine) => void) {
-    if (!this.engine) return;
+    const engine = this.current();
+    if (!engine) return;
     // While a large graph loads (GraphEngine.setDataAsync), the call waits until it is shown.
-    const engine = this.engine;
     engine.whenLoaded(() => {
       if (this.engine !== engine) return;
       fn(engine);
@@ -230,12 +239,12 @@ export class GraphController {
   }
 
   isCollapsed(id: string): boolean {
-    return this.engine?.isCollapsed(id) ?? false;
+    return this.current()?.isCollapsed(id) ?? false;
   }
 
   /** A group with its members, or undefined when no node has it. */
   group(id: string): GraphGroup | undefined {
-    return this.engine?.group(id);
+    return this.current()?.group(id);
   }
 
   /** What a group's hull and super node are captioned; null goes back to its id. */
@@ -262,7 +271,7 @@ export class GraphController {
   }
 
   isPinned(id: string): boolean {
-    return this.engine?.isPinned(id) ?? false;
+    return this.current()?.isPinned(id) ?? false;
   }
 
   unpinAll() {
@@ -283,24 +292,24 @@ export class GraphController {
   // ---- Inspection
 
   node(id: string): GraphNode | undefined {
-    return this.engine?.node(id);
+    return this.current()?.node(id);
   }
 
   /** A node's position in graph coordinates. */
   position(id: string): { x: number; y: number } | undefined {
-    return this.engine?.position(id);
+    return this.current()?.position(id);
   }
 
   degree(id: string): number {
-    return this.engine?.degree(id) ?? 0;
+    return this.current()?.degree(id) ?? 0;
   }
 
   neighbors(id: string): GraphNode[] {
-    return this.engine?.neighborsOf(id) ?? [];
+    return this.current()?.neighborsOf(id) ?? [];
   }
 
   edgesOf(id: string): ResolvedEdge[] {
-    return this.engine?.edgesOf(id) ?? [];
+    return this.current()?.edgesOf(id) ?? [];
   }
 
   // ---- Export
@@ -310,7 +319,7 @@ export class GraphController {
    * `URL.createObjectURL(blob)` shows it in an `<Image>`, `Clipboard.writeImage` or `Share` take it.
    */
   async toImage(options: ToImageOptions = {}): Promise<Blob> {
-    const first = this.engine;
+    const first = this.current();
     if (!first) throw new Error("GraphController.toImage: no GraphView is attached");
     // A large graph still loading: draw it once it is shown, not the one it replaces; reject if unmounted meanwhile.
     await new Promise<void>((resolve, reject) =>

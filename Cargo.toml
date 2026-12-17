@@ -1,6 +1,6 @@
 [package]
 name = "nsh-graph"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "An interactive network graph view for Native Shell (NSH): TSX components with the force layout and painting in Rust"
@@ -20,7 +20,7 @@ include = ["/Cargo.toml", "/nsh.json", "/README.md", "/LICENSE", "/src/**/*.ts",
 path = "native/src/lib.rs"
 
 [dependencies]
-nsh-core = "0.9.0"
+nsh-core = "0.10.0"
 
 [profile.dev]
 # The layout runs every frame: even debug builds need it optimized.

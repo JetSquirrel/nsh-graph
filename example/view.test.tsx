@@ -59,6 +59,22 @@ describe("putting a layout back with the controller", () => {
   }, 60_000);
 });
 
+describe("the controller in the handler that changes the props", () => {
+  test("sees the data just given", async () => {
+    const app = await open("./fixtures/SameHandler.tsx", { width: 800, height: 600 });
+    await app.waitFor("id:graph");
+    await app.press("id:grow");
+    await app.waitFor("text:n3 there, degree of n1 2, selected n3 1x");
+  });
+
+  test("may be called after the data that keeps the view mounted is gone", async () => {
+    const app = await open("./fixtures/SameHandler.tsx", { width: 800, height: 600 });
+    await app.waitFor("id:graph");
+    await app.press("id:close");
+    await app.waitFor("text:closed");
+  });
+});
+
 /** A context that records the colors strokes are drawn with. */
 function strokes() {
   const seen = new Set<string>();

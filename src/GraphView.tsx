@@ -180,6 +180,17 @@ const isMod = (m?: Modifiers | null): boolean => {
   return m.control;
 };
 
+/** What reading some props gave. NSH reports an error thrown in a `computed` even if its reader catches it. */
+type Attempt<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+function attempt<T>(read: () => T): Attempt<T> {
+  try {
+    return { ok: true, value: read() };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
 /** Where the tooltip sits in the view: beside the pointer, on the side with room. */
 type TipPlace = { left?: number; right?: number; top?: number; bottom?: number; maxWidth: number };
 
@@ -299,23 +310,32 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
 
   // ---- Props into the engine
 
+  // Each is a new object whenever what it reads changes, so `applied…` tells whether the engine has it yet.
+  const latestOptions = computed(() => attempt((): Partial<EngineOptions> => ({
+    layout: props.layout ?? "force",
+    force: props.force ?? {},
+    hierarchical: props.hierarchical ?? {},
+    nodeSizing: props.nodeSizing ?? { kind: "degree", min: 14, max: 30 },
+    colorBy: props.colorBy ?? "category",
+    labelMode: props.labelMode ?? "auto",
+    arrows: props.arrows ?? true,
+    edgeLabels: props.edgeLabels ?? false,
+    groupHulls: props.groupHulls ?? false,
+    stickyDrag: props.stickyDrag ?? false,
+    minZoom: props.minZoom ?? 0.05,
+    maxZoom: props.maxZoom ?? 6,
+    reduceMotion: props.reduceMotion ?? reduceMotion(),
+  })));
+  const latestData = computed(() => attempt(() => props.data));
+  let appliedOptions: Attempt<Partial<EngineOptions>> | null = null;
+  let appliedData: Attempt<GraphDataInput<N, E>> | null = null;
+
   let lastColorBy: ColorBy | null = null;
-  effect(() => {
-    const options: Partial<EngineOptions> = {
-      layout: props.layout ?? "force",
-      force: props.force ?? {},
-      hierarchical: props.hierarchical ?? {},
-      nodeSizing: props.nodeSizing ?? { kind: "degree", min: 14, max: 30 },
-      colorBy: props.colorBy ?? "category",
-      labelMode: props.labelMode ?? "auto",
-      arrows: props.arrows ?? true,
-      edgeLabels: props.edgeLabels ?? false,
-      groupHulls: props.groupHulls ?? false,
-      stickyDrag: props.stickyDrag ?? false,
-      minZoom: props.minZoom ?? 0.05,
-      maxZoom: props.maxZoom ?? 6,
-      reduceMotion: props.reduceMotion ?? reduceMotion(),
-    };
+  const applyOptions = (latest: Attempt<Partial<EngineOptions>>) => {
+    if (latest === appliedOptions) return;
+    if (!latest.ok) throw latest.error;
+    appliedOptions = latest;
+    const options = latest.value;
     untracked(() => {
       // While a large graph loads, the options wait for it: applying them now would finish the load in one
       // call (`setOptions` does), which on a big graph runs past the 2 s NSH allows. The graph on screen
@@ -331,10 +351,13 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
         invalidate();
       });
     });
-  });
+  };
 
-  effect(() => {
-    const data = props.data;
+  const applyData = (latest: Attempt<GraphDataInput<N, E>>) => {
+    if (latest === appliedData) return;
+    if (!latest.ok) throw latest.error;
+    appliedData = latest;
+    const d = latest.value;
     untracked(() => {
       const shown = () => {
         if (!alive) return;
@@ -342,7 +365,6 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
         dataVersion.update((n) => n + 1);
         invalidate();
       };
-      const d = data;
       if (d.nodes.length + d.edges.length > CHUNKED_LOAD) {
         tipTarget.set(null);
         engine.setDataAsync(d).then(shown, (err) => console.error("nsh-graph: loading the data failed", err));
@@ -352,12 +374,29 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
         shown();
       }
     });
-  });
+  };
+
+  effect(() => applyOptions(latestOptions()));
+  effect(() => applyData(latestData()));
+
+  /**
+   * Applies the props an event handler has changed so far. NSH runs effects once the handler returns, but the
+   * handler may already call the controller about the data it just gave (`data.set(…); graph.setPositions(…)`).
+   */
+  const sync = () =>
+    untracked(() => {
+      const options = latestOptions();
+      const data = latestData();
+      // The handler took away what the props read: the view is about to unmount. If not, the effects throw.
+      if (!options.ok || !data.ok || !data.value) return;
+      applyOptions(options);
+      applyData(data);
+    });
 
   effect(() => {
     const c = props.controller;
     if (!c) return;
-    c._attach(engine, invalidate, () => untracked(theme));
+    c._attach(engine, invalidate, () => untracked(theme), sync);
     untracked(() => c._report({ selection: selection(), zoom: engine.k, settling: engine.animating }));
     lastZoom = engine.k;
     cleanup(() => c._detach(engine));

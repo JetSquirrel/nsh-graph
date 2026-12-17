@@ -3,7 +3,7 @@
   "id": "dev.nshgraph.perf",
   "version": "0.0.0",
   "build": 1,
-  "nsh": ">=0.9",
+  "nsh": ">=0.10",
   "capabilities": {
     "application": true,
     "network": { "hosts": ["raw.githubusercontent.com"] }
