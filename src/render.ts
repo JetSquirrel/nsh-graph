@@ -72,13 +72,19 @@ const MIN_NODE_PX = 1.75;
 /** A super node's inner ring: how far inside its edge, and how wide, in graph units (it zooms with the node). */
 const SUPER_RING_INSET = 5;
 const SUPER_RING_WIDTH = 2;
+/**
+ * Text widths by font and text, one cache per `measureText`: NSH hands `<Canvas>` a new context every draw,
+ * but they share one `measureText`, so widths carry from frame to frame; a context that measures differently
+ * (a test's fake) has a function of its own and so a cache of its own.
+ */
 const widthCaches = new WeakMap<object, Map<string, number>>();
 /** Scratch space for `renderGraph`: the straight edges' arrow tips (x, y and angle per edge). */
 let tipBuffer = new Float64Array(0);
 
 function measure(cx: Ctx2D, font: string, text: string): number {
-  let cache = widthCaches.get(cx);
-  if (!cache) widthCaches.set(cx, (cache = new Map()));
+  const by = cx.measureText;
+  let cache = widthCaches.get(by);
+  if (!cache) widthCaches.set(by, (cache = new Map()));
   const key = font + String.fromCharCode(0xe000) + text;
   let w = cache.get(key);
   if (w === undefined) {

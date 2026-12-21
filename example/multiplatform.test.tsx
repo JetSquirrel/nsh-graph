@@ -148,6 +148,37 @@ describe("renderer pin badges, oversized node clipping, and per-context text mea
     expect(narrowMeasured).toBeGreaterThan(0);
     expect(wideMeasured).toBeGreaterThan(0);
   });
+
+  test("a new context every draw still reuses the widths its measureText gave", () => {
+    // NSH's <Canvas> passes a new context to each draw, all with the same measureText.
+    const e = new core.GraphEngine({ layout: "grid", reduceMotion: true, labelMode: "always", nodeSizing: { kind: "fixed", radius: 20 } });
+    e.setSize(400, 300);
+    e.setData({
+      nodes: [
+        { id: "a", caption: "Frame-to-frame A", x: -60, y: 0, pinned: true },
+        { id: "b", caption: "Frame-to-frame B", x: 60, y: 0, pinned: true },
+      ],
+      edges: [],
+    });
+    e.k = 1;
+    e.tx = 200;
+    e.ty = 150;
+    let measured = 0;
+    const measureText = (t: string) => {
+      measured++;
+      return { width: t.length * 6 };
+    };
+    const frame1 = recordingCtx(6);
+    frame1.ctx.measureText = measureText;
+    core.renderGraph(frame1.ctx, e, THEME, 400, 300);
+    expect(measured).toBeGreaterThan(0);
+
+    const first = measured;
+    const frame2 = recordingCtx(6);
+    frame2.ctx.measureText = measureText;
+    core.renderGraph(frame2.ctx, e, THEME, 400, 300);
+    expect(measured).toBe(first);
+  });
 });
 
 describe("imageFrame multi-platform OffscreenCanvas quotas", () => {
