@@ -403,7 +403,8 @@ nsh add github:JetSquirrel/nsh-graph <span class="c"># or directly from GitHub</
         <h3>Incremental updates &amp; large graphs</h3>
         <ul class="list">
           <li><b><code>mergeGraphData(current, incoming)</code></b> unions nodes and edges by id (preserving existing node fields when merging partial stand-ins) so expanding neighborhoods never jumps the layout.</li>
-          <li><b>Chunked async loading:</b> Past 8,000 nodes + edges, <code>GraphView</code> automatically loads data in slices via <code>GraphEngine.setDataAsync</code> so the app stays responsive — scaling up to ~145,000 nodes + links with the Rust backend.</li>
+          <li><b>Chunked async loading:</b> Past 8,000 nodes + edges, <code>GraphView</code> automatically loads data in slices via <code>GraphEngine.setDataAsync</code> so the app stays responsive. The largest grid measured had 322,096 nodes + links with the Rust backend, and 96,840 in TypeScript.</li>
+          <li><b>Updates at any time:</b> New data may arrive while a layout animates or a node is being dragged: both go on, and a drag ends early only when its node is gone.</li>
           <li><b>Color-blind-safe palette:</b> Eight fixed hues are assigned in first-seen order and never recycled. Categories past the eighth share a neutral gray, and removing a category never shifts other colors.</li>
         </ul>
         <div class="palette-grid" aria-label="Categorical palette">
@@ -428,7 +429,7 @@ nsh add github:JetSquirrel/nsh-graph <span class="c"># or directly from GitHub</
               <tr><td><code>data</code></td><td><em>required</em></td><td><code>GraphDataInput</code> (<code>{ nodes, edges }</code>). Changes are diffed by id.</td></tr>
               <tr><td><code>controller</code></td><td>—</td><td>Imperative &amp; reactive handle from <code>createGraphController()</code>.</td></tr>
               <tr><td><code>layout</code></td><td><code>"force"</code></td><td><code>"force"</code>, <code>"hierarchical"</code>, <code>"circular"</code>, or <code>"grid"</code>. Switching tweens node positions.</td></tr>
-              <tr><td><code>force</code></td><td>see below</td><td>Partial <code>ForceConfig</code> tuning links, charge, gravity, groups, and cooling.</td></tr>
+              <tr><td><code>force</code></td><td>see below</td><td>Partial <code>ForceConfig</code> tuning links, charge, gravity, groups, and cooling. A setting left out has its default.</td></tr>
               <tr><td><code>hierarchical</code></td><td>see below</td><td>Partial <code>HierarchicalConfig</code> (<code>direction</code>, <code>layerGap</code>, <code>nodeGap</code>).</td></tr>
               <tr><td><code>nodeSizing</code></td><td>degree, 14–30</td><td><code>{ kind: "fixed", radius }</code> or <code>{ kind: "degree", min, max }</code>.</td></tr>
               <tr><td><code>colorBy</code></td><td><code>"category"</code></td><td><code>"category"</code> or <code>"group"</code>.</td></tr>
@@ -532,7 +533,10 @@ nsh add github:JetSquirrel/nsh-graph <span class="c"># or directly from GitHub</
       <section class="doc-sec" id="controller">
         <h2>Controller</h2>
         <p>
-          Create a handle with <code>createGraphController()</code> and pass it to <code>&lt;GraphView controller={graph} /&gt;</code>. Its reactive properties are NSH signals, so reading them in JSX or <code>effect()</code> tracks changes automatically. Calls made while a large graph is still loading asynchronously are queued and run once it is ready.
+          Create a handle with <code>createGraphController()</code> and pass it to <code>&lt;GraphView controller={graph} /&gt;</code>. Its reactive properties are NSH signals, so reading them in JSX or <code>effect()</code> tracks changes automatically. Calls that change the view while a large graph is still loading are queued and run once it is ready.
+        </p>
+        <p>
+          An event handler can change the view's props and call the controller right after: the controller applies the new props first, so <code>data.set(saved.data); graph.setPositions(saved.positions)</code> places the new nodes.
         </p>
         <div class="code-wrap">
           <pre><code><span class="k">const</span> graph = <span class="t">createGraphController</span>();
@@ -565,7 +569,7 @@ graph.<span class="t">isCollapsed</span>(id);  graph.<span class="t">group</span
           <button class="copy-btn" type="button">Copy</button>
         </div>
         <p class="muted">
-          <code>toImage(options?)</code> waits if a large graph is still loading and automatically scales down graphs larger than <code>maxSize</code> (default <code>8192</code> px per side) instead of failing.
+          <code>toImage(options?)</code> waits if a large graph is still loading and automatically scales down graphs larger than <code>maxSize</code> (default <code>8192</code> px per side) or <code>maxPixels</code> (total area; default 64 Mpx, 16 Mpx on the mobile web) instead of failing.
         </p>
       </section>
 

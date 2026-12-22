@@ -28,12 +28,14 @@ model) and on [Neo4j NVL](https://neo4j.com/docs/nvl/current/) (data model, cont
   order is fixed and never cycled; categories past the eighth share a neutral gray. A category keeps its color
   when others are filtered out.
 - **Data**: pass `data`. Changes are diffed by id, so nodes keep their positions, pins and selection; new nodes
-  start next to a neighbor. [Amazon Neptune](#amazon-neptune) query results (openCypher and Gremlin) convert
+  start next to a neighbor. New data may arrive mid-layout or mid-drag: both go on. [Amazon Neptune](#amazon-neptune) query results (openCypher and Gremlin) convert
   directly, and a small client queries Neptune over HTTPS with IAM (SigV4) signing. Past 8,000 nodes + edges, the
   view loads data a slice at a time (`GraphEngine.setDataAsync`), so the app keeps answering and graphs too large
-  to load in one 2 s call still load: up to about 145,000 nodes + links with the Rust backend.
+  to load in one 2 s call still load. The [largest grid measured](docs/comparison.md#how-large-a-graph-it-draws) had
+  322,096 nodes + links with the Rust backend, and 96,840 in TypeScript.
 - **Export**: `controller.toImage()` renders the whole graph to a PNG through `OffscreenCanvas`. It waits for a
-  graph still loading, and draws a graph too big for `maxSize` (default 8,192 px a side) smaller instead of failing.
+  graph still loading, and draws a graph too big for `maxSize` (default 8,192 px a side) or `maxPixels` (total area;
+  default 64 Mpx, 16 Mpx on the mobile web) smaller instead of failing.
 
 ## Install
 
@@ -153,6 +155,10 @@ graph.isCollapsed(id);  graph.group(id);  graph.selectGroup(id);  graph.setGroup
 const png = await graph.toImage({ scale: 2 });   // Blob
 ```
 
+An event handler can change the view's props and call the controller right after, in the same handler: the controller
+applies the new props first. So `data.set(saved.data); graph.setPositions(saved.positions)` places the new nodes. While
+a large graph loads, calls that change the view wait until it is shown.
+
 ### Communities
 
 Nodes that share a `group` (a community from Louvain, say) form a group. `graph.collapseGroup(id)` draws the
@@ -246,13 +252,17 @@ Import from `"nsh-graph/core"` (`src/core.ts`) when running outside NSH (Node, B
 nsh.json          the nshm: exports "nsh-graph" (src/index.ts) and "nsh-graph/core" (src/core.ts)
 Cargo.toml        the crate: the Rust module "nsh-graph/native" (native/src/lib.rs)
 src/
+  index.ts        the "nsh-graph" entrypoint: the components, the controller and everything in core.ts
   core.ts         headless / runtime-agnostic entrypoint (no "nsh" import)
   types.ts        data model and options
   simulation.ts   force simulation (link, charge, gravity, groups, alpha cooling)
   quadtree.ts     Barnes–Hut many-body force and collision grid on typed arrays
   layouts.ts      hierarchical / circular / grid layouts
+  pivot.ts        pivot MDS: a large force layout's starting positions, from graph distances
   geometry.ts     edge shapes, hit testing, convex hulls
   engine.ts       state: data diffing, viewport, hover, selection, dragging, tweens
+  groups.ts       collapsed groups: super nodes, bundled edges, adjacency in typed arrays
+  edges.ts        the data's and the drawn edges, as columns of typed arrays
   render.ts       Canvas 2D drawing, label collision culling
   palette.ts      categorical palette, CSS Color 4 / named color parsing, ink contrast
   controller.ts   imperative handle
@@ -262,6 +272,7 @@ src/
   tooltip.ts      what the built-in tooltip says (plain TypeScript)
   native.ts       the optional Rust backend's interface and setNativeBackend
   neptune.ts      Amazon Neptune: openCypher and Gremlin results as graph data, an HTTPS client
+  standins.ts     marks nodes a query result names without describing
   sigv4.ts        AWS Signature Version 4 (Neptune's IAM authentication) on WebCrypto
 native/src/
   lib.rs          the native module: ForceLayout and GraphPainter, data in host-endian typed-array buffers

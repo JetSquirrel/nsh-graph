@@ -151,7 +151,7 @@ earlier tables: grids that work didn't touch took up to twice as long to load as
 | 328 × 328 | 322,096 | | | | 673 ms (11.4 s) | 166 ms | 655 ms |
 | 400 × 400 | 479,200 | | | | **out of memory** | | |
 
-In an app, `GraphView` loads graphs of up to 20,000 nodes + links in one call, and slices only larger ones.
+In an app, `GraphView` loads graphs of up to 8,000 nodes + links in one call, and slices only larger ones.
 
 What it shows:
 
