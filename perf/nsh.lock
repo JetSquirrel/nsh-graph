@@ -3,7 +3,7 @@
   "packages": [
     {
       "name": "nsh-graph",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "path": "..",
       "module": "nsh-graph/native",
       "exports": {

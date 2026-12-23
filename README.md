@@ -51,7 +51,7 @@ This adds it to `"dependencies"` in the app's nsh.json and pins it in `nsh.lock`
 and, optionally, the Rust backend from `"nsh-graph/native"` (see [Rust backend](#rust-backend)). The package
 includes Rust, so the app builds with the Rust toolchain (and the `wasm32-unknown-unknown` target for the web).
 
-Requires NSH 0.10 or later (its Rust side builds against `nsh-core` 0.10). 0.6 added `onKeyDown`, `onPinch` and `captureKeys`, which the view uses.
+Requires NSH 0.11 or later (its Rust side builds against `nsh-core` 0.11). 0.6 added `onKeyDown`, `onPinch` and `captureKeys`, which the view uses.
 
 ## Use
 
@@ -405,7 +405,7 @@ cargo test                      # the Rust crate on its own
 package the way an app does (`"dependencies": { "nsh-graph": { "path": ".." } }`), so it also builds the crate.
 
 To release: bump `version` in `Cargo.toml`, then `cargo publish` and tag the same version
-(`git tag v0.7.0 && git push --tags`), which is what `nsh add github:JetSquirrel/nsh-graph` installs. Apps update
+(`git tag v0.8.0 && git push --tags`), which is what `nsh add github:JetSquirrel/nsh-graph` installs. Apps update
 with `nsh update nsh-graph`.
 
 ## Roadmap
