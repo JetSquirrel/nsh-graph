@@ -3,7 +3,7 @@
  * nodes with selection and hover rings, and captions. Captions and edge labels are drawn in screen space
  * so they stay the same size at every zoom.
  */
-import type { GraphEngine } from "./engine";
+import type { GraphEngine, NodeColors } from "./engine";
 import { roundedHullPath, convexHull, hullTop, type EdgeShape } from "./geometry";
 import { inkOn, withAlpha } from "./palette";
 
@@ -67,6 +67,10 @@ export function tintAlpha(edgeCount: number): number {
 }
 
 const DIM = 0.18;
+/** Edges that are not highlighted are captioned from this zoom on. */
+const MIN_EDGE_TEXT_ZOOM = 0.55;
+/** An edge caption whose middle is further than this outside the view (in points) does not reach into it. */
+const EDGE_TEXT_REACH = 100;
 /** Nodes are drawn at least this big (radius, in screen points), so a graph seen whole still shows its colors. */
 const MIN_NODE_PX = 1.75;
 /** A super node's inner ring: how far inside its edge, and how wide, in graph units (it zooms with the node). */
@@ -128,6 +132,82 @@ export function strokeWidth(width: number | undefined): number {
   return width !== undefined && Number.isFinite(width) && width > 0 ? width : 1.5;
 }
 
+/**
+ * What the Rust painter traced for an engine's last frame, as paths, with everything it was traced from. While only
+ * the view moves (the user pans, or zooms a little), the next frame draws the same paths again instead of having
+ * every edge and node traced, passed to JS and parsed anew.
+ */
+interface TracedPaths {
+  painter: unknown;
+  edges: unknown;
+  nodes: unknown;
+  colors: NodeColors;
+  geometryVersion: number;
+  tint: boolean;
+  arrows: boolean;
+  arrowLength: number;
+  minR: number;
+  decimals: number;
+  states: Uint8Array;
+  /** The focused nodes (the others are dimmed), or null. */
+  focusNodes: ReadonlySet<number> | null;
+  /** The part of the graph traced, in graph units: the view, or more once the view moves. */
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  /** By pass: the lines and arrow heads of the edges with the default look, each in several paths (`EDGES_PER_PATH`). */
+  lines: unknown[][];
+  heads: unknown[][];
+  /** By color: those of pass 1 when tinted. */
+  tintedLines: unknown[][];
+  tintedHeads: unknown[][];
+  /** By node batch: the circles, in several paths too, and the largest radius among them. */
+  circles: unknown[][];
+  largest: Float64Array;
+}
+const tracedPaths = new WeakMap<object, TracedPaths>();
+/**
+ * How much goes into one path. Stroking lines that cross each other costs Core Graphics more than their number
+ * squared when they are one path: 10,000 edges in 7 paths took a minute on the CPU, in paths of up to 64 edges a
+ * third of a second. NSH's macOS host paints a canvas on the CPU, on its main thread, until it has painted ten times
+ * in a second, so a graph that takes longer than that to paint froze whenever a drag began after a pause.
+ */
+const EDGES_PER_PATH = 48;
+/** The same in characters of path data (about 22 an edge, 50 a node: circles hardly cross, so more go together). */
+const EDGE_PATH_CHARS = 1_000;
+const NODE_PATH_CHARS = 8_000;
+
+/** Cuts SVG path data into pieces of about `chars`, each starting at a subpath (`M`; the painter's are absolute). */
+export function splitPath(d: string, chars: number): string[] {
+  const out: string[] = [];
+  let from = 0;
+  while (from < d.length) {
+    const next = d.length - from <= chars ? -1 : d.indexOf("M", from + chars);
+    const to = next < 0 ? d.length : next;
+    out.push(d.slice(from, to));
+    from = to;
+  }
+  return out;
+}
+/** How far past the view paths are traced once it moves, as a share of its size: further is traced less often, but paints more. */
+const TRACE_AHEAD = 0.2;
+/** Paths traced for this many times the view's area or less are drawn again; more would paint mostly what is off screen. */
+const MAX_TRACED_AREA = 6;
+
+function sameSet(a: ReadonlySet<number> | null, b: ReadonlySet<number> | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /** How `renderGraph` builds a path from SVG path data: `(d) => new Path2D(d)` with NSH's `Path2D`. */
 export interface RenderPaths {
   path: (d: string) => unknown;
@@ -150,7 +230,8 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   }
   if (nodes.length === 0) return;
 
-  const { fills, distinct, rank } = engine.nodeColors(theme.palette, theme.other);
+  const colors = engine.nodeColors(theme.palette, theme.other);
+  const { fills, distinct, rank } = colors;
   const focus = engine.focus();
   const selectedId = engine.selected;
   const selNode =
@@ -234,7 +315,6 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   else for (const i of focus.edges) states[i] = 2;
   if (hoverEdge >= 0) states[hoverEdge] = 2;
   if (selEdge >= 0) states[selEdge] = 2;
-  const state = (i: number) => states[i] as 0 | 1 | 2;
   const arrowLen = (w: number) => Math.max(7, w * 3.2);
   const edgeWidth = (i: number) => Math.max(strokeWidth(edges.look(i).width), 0.75 * px);
 
@@ -300,49 +380,112 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   // The batched edges all have the default width, so the same arrow.
   const batchArrow = arrowLen(Math.max(1.5, 0.75 * px));
   const batchBack = batchArrow * 0.7;
+  /** Draws a batch's lines, then their arrow heads, `EDGES_PER_PATH` to a path. */
+  const drawBatch = (batch: number[], color: string) => {
+    cx.strokeStyle = color;
+    for (let from = 0; from < batch.length; from += EDGES_PER_PATH) {
+      const to = Math.min(batch.length, from + EDGES_PER_PATH);
+      cx.beginPath();
+      for (let j = from; j < to; j++) traceLine(batch[j], batchBack);
+      cx.stroke();
+    }
+    if (!arrows) return;
+    cx.fillStyle = color;
+    for (let from = 0; from < batch.length; from += EDGES_PER_PATH) {
+      const to = Math.min(batch.length, from + EDGES_PER_PATH);
+      cx.beginPath();
+      for (let j = from; j < to; j++) traceHead(batch[j], batchArrow);
+      cx.fill();
+    }
+  };
 
   // Edges with a color or width of their own are drawn one by one; the others share a path per pass.
   const customs = engine.customEdges;
-  let traced: string[] | null = null;
   const batches: number[][] = [[], [], []];
   const tint = theme.edgeTint === true && distinct.length <= MAX_TINTS;
-  // With `tint`, pass 1 is drawn one batch per source color: tinted[r] (or tintedPaths[r], from the painter).
+  // With `tint`, pass 1 is drawn one batch per source color: tinted[r] (or the painter's path of that color).
   const tinted: number[][] = tint ? Array.from({ length: distinct.length }, () => []) : [];
-  let tintedPaths: (string[] | null)[] = [];
   const tintColor = (r: number) => withAlpha(distinct[r], tintAlpha(edges.length));
-  if (native) {
-    // The Rust painter traces each pass's default-look edges into two SVG paths (lines, arrow heads).
-    engine.paintPositions(native.painter, minR);
+  // Node batch b holds the dimmed nodes of color `distinct[b]` for b < nc, the others of `distinct[b - nc]` after them.
+  const nc = distinct.length;
+  const nb = nc * 2;
+  /** Has the Rust painter trace the edges and nodes in a part of the graph, as paths. */
+  const trace = (painter: NonNullable<typeof native>["painter"], x0: number, y0: number, x1: number, y1: number): TracedPaths => {
+    const pieces = (d: string | undefined, chars: number) => (d ? splitPath(d, chars).map(native!.path) : []);
+    engine.paintPositions(painter, minR);
     let sent = states;
     if (customs.length > 0) {
       sent = states.slice();
       for (const i of customs) sent[i] = 255;
     }
-    const view = [vx0, vy0, vx1, vy1, arrows ? 1 : 0, arrowLen(Math.max(1.5, 0.75 * px)), decimals];
-    if (tint && native.painter.traceEdgeBatches) {
+    const view = [x0, y0, x1, y1, arrows ? 1 : 0, batchArrow, decimals];
+    // Two strings a pass: the lines and the arrow heads of its default-look edges.
+    let passes: string[];
+    let perColor: string[][] = [];
+    if (tint && painter.traceEdgeBatches) {
       // One pass over the edges in Rust: batch 0 dimmed, 1 highlighted, 2 + r the normal edges of color r.
       const keys = new Uint8Array(edges.length);
       for (let i = 0; i < edges.length; i++) {
         const st = sent[i];
         keys[i] = st === 255 ? 255 : st === 0 ? 0 : st === 2 ? 1 : 2 + rank[eSource[i]];
       }
-      const out = native.painter.traceEdgeBatches(keys, 2 + distinct.length, view);
-      traced = [out[0], out[1], "", "", out[2], out[3]];
-      tintedPaths = distinct.map((_, r) => ["", "", out[4 + 2 * r], out[5 + 2 * r]]);
+      const out = painter.traceEdgeBatches(keys, 2 + nc, view);
+      passes = [out[0], out[1], "", "", out[2], out[3]];
+      perColor = distinct.map((_, r) => [out[4 + 2 * r], out[5 + 2 * r]]);
     } else if (tint) {
       // An older painter: passes 0 and 2 as usual, and pass 1 once per color.
-      const perColor = distinct.map(() => new Uint8Array(edges.length).fill(255));
+      const masks = distinct.map(() => new Uint8Array(edges.length).fill(255));
       const rest = sent === states ? states.slice() : sent;
       for (let i = 0; i < edges.length; i++) {
         if (rest[i] !== 1) continue;
-        perColor[rank[eSource[i]]][i] = 1;
+        masks[rank[eSource[i]]][i] = 1;
         rest[i] = 255;
       }
-      sent = rest;
-      tintedPaths = perColor.map((p) => native.painter.traceEdges(p, view));
-      traced = native.painter.traceEdges(sent, view);
+      perColor = masks.map((m) => painter.traceEdges(m, view).slice(2, 4));
+      passes = painter.traceEdges(rest, view);
     } else {
-      traced = native.painter.traceEdges(sent, view);
+      passes = painter.traceEdges(sent, view);
+    }
+    const keys = new Uint32Array(nodes.length);
+    const largest = new Float64Array(nb);
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.x < x0 || n.x > x1 || n.y < y0 || n.y > y1) {
+        keys[i] = 0xffffffff;
+        continue;
+      }
+      const b = (focus !== null && !focus.nodes.has(i) ? 0 : nc) + rank[i];
+      keys[i] = b;
+      if (n.r > largest[b]) largest[b] = n.r;
+    }
+    const circles = painter.traceNodes(new Uint8Array(keys.buffer), nb, [x0, y0, x1, y1, decimals]);
+    return {
+      painter, edges, nodes, colors, geometryVersion: engine.geometryVersion, tint, arrows, arrowLength: batchArrow, minR, decimals,
+      states, focusNodes: focus && focus.nodes, x0, y0, x1, y1,
+      lines: [0, 2, 4].map((i) => pieces(passes[i], EDGE_PATH_CHARS)),
+      heads: [1, 3, 5].map((i) => pieces(passes[i], EDGE_PATH_CHARS)),
+      tintedLines: perColor.map((c) => pieces(c[0], EDGE_PATH_CHARS)),
+      tintedHeads: perColor.map((c) => pieces(c[1], EDGE_PATH_CHARS)),
+      circles: Array.from({ length: nb }, (_, b) => pieces(circles[b], NODE_PATH_CHARS)),
+      largest,
+    };
+  };
+  let traced: TracedPaths | null = null;
+  if (native) {
+    const last = tracedPaths.get(engine);
+    const same =
+      last !== undefined && last.painter === native.painter && last.edges === edges && last.nodes === nodes && last.colors === colors &&
+      last.geometryVersion === engine.geometryVersion && last.tint === tint && last.arrows === arrows && last.arrowLength === batchArrow &&
+      last.minR === minR && last.decimals === decimals && sameSet(last.focusNodes, focus && focus.nodes) && sameBytes(last.states, states);
+    const covers = same && last.x0 <= vx0 && last.y0 <= vy0 && last.x1 >= vx1 && last.y1 >= vy1;
+    if (covers && (last.x1 - last.x0) * (last.y1 - last.y0) <= MAX_TRACED_AREA * (vx1 - vx0) * (vy1 - vy0)) {
+      traced = last;
+    } else {
+      // Only the view moved since the last frame: it will likely go on moving, so trace some way around it.
+      const ax = same ? (vx1 - vx0) * TRACE_AHEAD : 0;
+      const ay = same ? (vy1 - vy0) * TRACE_AHEAD : 0;
+      traced = trace(native.painter, vx0 - ax, vy0 - ay, vx1 + ax, vy1 + ay);
+      tracedPaths.set(engine, traced);
     }
   } else {
     const isCustom = new Uint8Array(edges.length);
@@ -376,109 +519,65 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
       cx.lineWidth = Math.max(1.5, 0.75 * px);
       for (let r = 0; r < distinct.length; r++) {
         const color = tintColor(r);
-        const paths = tintedPaths[r];
-        if (native && paths) {
-          if (paths[2]) {
-            cx.strokeStyle = color;
-            cx.stroke(native.path(paths[2]));
-          }
-          if (arrows && paths[3]) {
-            cx.fillStyle = color;
-            cx.fill(native.path(paths[3]));
-          }
+        if (traced) {
+          cx.strokeStyle = color;
+          for (const lines of traced.tintedLines[r]) cx.stroke(lines);
+          cx.fillStyle = color;
+          for (const heads of traced.tintedHeads[r]) cx.fill(heads);
           continue;
         }
         const batch = tinted[r];
         if (!batch || batch.length === 0) continue;
-        cx.beginPath();
-        for (const i of batch) traceLine(i, batchBack);
-        cx.strokeStyle = color;
-        cx.stroke();
-        if (arrows) {
-          cx.beginPath();
-          for (const i of batch) traceHead(i, batchArrow);
-          cx.fillStyle = color;
-          cx.fill();
-        }
+        drawBatch(batch, color);
       }
     }
-    if (traced && native) {
-      const lines = traced[pass * 2];
-      const heads = traced[pass * 2 + 1];
-      if (lines) {
-        cx.strokeStyle = color;
-        cx.lineWidth = Math.max(1.5, 0.75 * px) * (pass === 2 ? 1.4 : 1);
-        cx.stroke(native.path(lines));
-      }
-      if (arrows && heads) {
-        cx.fillStyle = color;
-        cx.fill(native.path(heads));
-      }
+    if (traced) {
+      cx.strokeStyle = color;
+      cx.lineWidth = Math.max(1.5, 0.75 * px) * (pass === 2 ? 1.4 : 1);
+      for (const lines of traced.lines[pass]) cx.stroke(lines);
+      cx.fillStyle = color;
+      for (const heads of traced.heads[pass]) cx.fill(heads);
       continue;
     }
     const batch = batches[pass];
     if (batch.length === 0) continue;
-    cx.beginPath();
-    for (const i of batch) traceLine(i, batchBack);
-    cx.strokeStyle = color;
     cx.lineWidth = Math.max(1.5, 0.75 * px) * (pass === 2 ? 1.4 : 1);
-    cx.stroke();
-    if (arrows) {
-      cx.beginPath();
-      for (const i of batch) traceHead(i, batchArrow);
-      cx.fillStyle = color;
-      cx.fill();
-    }
+    drawBatch(batch, color);
   }
   cx.globalAlpha = 1;
 
-  // ---- Nodes: one path per color (dimmed ones first, beneath), not a fill and a stroke per node. Batch b
-  // holds the dimmed nodes of color `distinct[b]` for b < nc, the others of `distinct[b - nc]` after them.
-  const nc = distinct.length;
-  const nb = nc * 2;
-  const counts = new Uint32Array(nb);
-  // Whether a batch has a node big enough on screen for a ring.
-  const ringed = new Uint8Array(nb);
-  const keys = native ? new Uint32Array(nodes.length) : null;
-  const members: number[][] | null = native ? null : Array.from({ length: nb }, () => []);
-  for (let i = 0; i < nodes.length; i++) {
-    if (inView[i] === 0) {
-      if (keys) keys[i] = 0xffffffff;
-      continue;
+  // ---- Nodes: one path per color (dimmed ones first, beneath), not a fill and a stroke per node.
+  const members: number[][] = traced ? [] : Array.from({ length: nb }, () => []);
+  if (!traced) {
+    for (let i = 0; i < nodes.length; i++) {
+      if (inView[i] === 1) members[(focus !== null && !focus.nodes.has(i) ? 0 : nc) + rank[i]].push(i);
     }
-    const n = nodes[i];
-    const b = (focus !== null && !focus.nodes.has(i) ? 0 : nc) + rank[i];
-    if (keys) keys[i] = b;
-    else members![b].push(i);
-    counts[b]++;
-    if (n.r * k >= 5) ringed[b] = 1;
   }
-  // The Rust painter traces each batch's circles into one path.
-  const circles = native && keys ? native.painter.traceNodes(new Uint8Array(keys.buffer), nb, [vx0, vy0, vx1, vy1, decimals]) : null;
   for (let b = 0; b < nb; b++) {
-    if (counts[b] === 0) continue;
+    if ((traced ? traced.circles[b] : members[b]).length === 0) continue;
     cx.globalAlpha = b < nc ? DIM + 0.1 : 1;
     cx.fillStyle = distinct[b % nc];
-    let path: unknown;
-    if (circles && native) {
-      if (!circles[b]) continue;
-      path = native.path(circles[b]);
-      cx.fill(path);
+    // The largest node of the batch: whether any is big enough on screen for a ring.
+    let largest = 0;
+    if (traced) {
+      largest = traced.largest[b];
+      for (const circles of traced.circles[b]) cx.fill(circles);
     } else {
       cx.beginPath();
-      for (const i of members![b]) {
+      for (const i of members[b]) {
         const n = nodes[i];
         const r = n.r < minR ? minR : n.r;
+        if (n.r > largest) largest = n.r;
         cx.moveTo(n.x + r, n.y);
         cx.arc(n.x, n.y, r, 0, Math.PI * 2);
       }
       cx.fill();
     }
     // A thin ring of the surface color keeps touching nodes apart (not worth drawing on specks).
-    if (ringed[b]) {
+    if (largest * k >= 5) {
       cx.strokeStyle = theme.surface;
       cx.lineWidth = 1.5 * px;
-      if (path !== undefined) cx.stroke(path);
+      if (traced) for (const circles of traced.circles[b]) cx.stroke(circles);
       else cx.stroke();
     }
   }
@@ -499,7 +598,8 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   cx.globalAlpha = 1;
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    const pinned = engine.isPinnedIndex(i);
+    // Most nodes have no pin: ask the engine (a dragged node is not pinned) only about those that do.
+    const pinned = (n.fx !== null || n.fy !== null) && engine.isPinnedIndex(i);
     if (!pinned && i !== hoverNode && (selNodes.size === 0 || !selNodes.has(i))) continue;
     if (inView[i] === 0) continue;
     if (selNodes.has(i)) {
@@ -568,7 +668,10 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
   const hub = (i: number) => hasHubs && focus === null && nodes[i].superOf === null && nodes[i].degree >= hubCut;
   const anyCaption = options.labelMode !== "never" && (!auto || emphasizedAny || maxR * k >= 9 || hasHubs);
   // Edge bundles are captioned with their count even without edgeLabels.
-  const edgeText = options.edgeLabels || engine.bundleCount > 0;
+  // Zoomed out, only the highlighted edges have room for a caption: with none, there is no edge text to place.
+  const highlighted = (focus !== null && focus.edges.size > 0) || hoverEdge >= 0 || selEdge >= 0;
+  const allEdgeText = k >= MIN_EDGE_TEXT_ZOOM;
+  const edgeText = (options.edgeLabels || engine.bundleCount > 0) && (allEdgeText || highlighted);
   // Seen whole, with nothing emphasized and no edge text, the only captions are hubs: look at those alone, not at
   // every node (11 ms a frame at 13,000 nodes on QuickJS).
   const hubsOnly = auto && anyCaption && !edgeText && !emphasizedAny && maxR * k < 9;
@@ -694,17 +797,30 @@ export function renderGraph(cx: Ctx2D, engine: GraphEngine, theme: RenderTheme, 
     cx.font = font;
     cx.textAlign = "center";
     cx.textBaseline = "middle";
-    // Highlighted edges first, so theirs win the space.
-    const candidates: number[] = [];
+    // Highlighted edges first, so theirs win the space. A caption sits on the middle of its edge: for a straight
+    // edge that is known without its shape, which leaves out most of a big graph's edges at once.
+    const tx0 = (-EDGE_TEXT_REACH - tx) / k - maxR;
+    const ty0 = (-EDGE_TEXT_REACH - ty) / k - maxR;
+    const tx1 = (width + EDGE_TEXT_REACH - tx) / k + maxR;
+    const ty1 = (height + EDGE_TEXT_REACH - ty) / k + maxR;
+    const strongEdges: number[] = [];
+    const otherEdges: number[] = [];
     for (let i = 0; i < edges.length; i++) {
-      if (!edges.look(i).caption || state(i) === 0) continue;
-      if (options.edgeLabels || edges.isBundle(i)) candidates.push(i);
+      const st = states[i];
+      if (st === 0 || (st === 1 && !allEdgeText)) continue;
+      const a = nodes[eSource[i]];
+      const b = nodes[eTarget[i]];
+      if (eBend[i] === 0 && a !== b) {
+        const mx = (a.x + b.x) / 2;
+        const my = (a.y + b.y) / 2;
+        if (mx < tx0 || mx > tx1 || my < ty0 || my > ty1) continue;
+      } else if (!edgeVisible(i)) continue;
+      if (!options.edgeLabels && !edges.isBundle(i)) continue;
+      if (!edges.look(i).caption) continue;
+      (st === 2 ? strongEdges : otherEdges).push(i);
     }
-    candidates.sort((a, b) => state(b) - state(a) || a - b);
-    for (const i of candidates) {
-      const st = state(i);
-      if (k < 0.55 && st !== 2) continue;
-      if (!edgeVisible(i)) continue;
+    for (const i of strongEdges.concat(otherEdges)) {
+      const st = states[i];
       const s = shape(i);
       const p = engine.graphToScreen(s.mid.x, s.mid.y);
       const text = truncate(edges.look(i).caption!, 24);

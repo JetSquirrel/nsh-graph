@@ -153,6 +153,8 @@ const DOUBLE_TAP_DIST_FINE = 14;
  * the 2 s NSH allows a call into JS.
  */
 const CHUNKED_LOAD = 8_000;
+/** How long scrolling or pinching rests before the hover follows what came under the pointer, in ms. */
+const HOVER_REST_MS = 80;
 /** The tooltip's distance from the pointer, in points. */
 const TIP_OFFSET = 14;
 
@@ -437,6 +439,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
 
   cleanup(() => {
     alive = false;
+    cancelHoverAtRest();
     if (raf !== undefined) cancelAnimationFrame(raf);
     raf = undefined;
     engine.onEvent = null;
@@ -470,6 +473,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
   };
 
   const onGrant = (e: GestureResponderEvent) => {
+    cancelHoverAtRest();
     const pt: PointerType = e.pointerType ?? "touch";
     if (pt === "touch") {
       if (engine.hoverAt(null)) invalidate();
@@ -640,8 +644,7 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     } else {
       engine.panBy(-e.delta.x, -e.delta.y);
     }
-    // The graph moved under the pointer: hover (and the tooltip) follow what is under it now.
-    if (!gesture) hoverAt(e.position);
+    hoverAtRest(e.position);
     invalidate();
   };
 
@@ -649,8 +652,27 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
     if (e.delta === 0) return;
     engine.holdLayout();
     engine.zoomAt(Math.max(0.1, 1 + e.delta), e.position.x, e.position.y);
-    if (!gesture) hoverAt(e.position);
+    hoverAtRest(e.position);
     invalidate();
+  };
+
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelHoverAtRest = () => {
+    if (hoverTimer !== undefined) clearTimeout(hoverTimer);
+    hoverTimer = undefined;
+  };
+  /**
+   * The graph moves under the pointer at p: hover (and the tooltip) follow what is under it once it rests. Doing so
+   * at every event would search the whole graph each time, and light up whatever passes by.
+   */
+  const hoverAtRest = (p: Point) => {
+    cancelHoverAtRest();
+    if (gesture) return;
+    tipPlace.set(null);
+    hoverTimer = setTimeout(() => {
+      hoverTimer = undefined;
+      if (alive && !gesture && hoverAt(p)) invalidate();
+    }, HOVER_REST_MS);
   };
 
   /**
@@ -688,10 +710,12 @@ export function GraphView<N = unknown, E = unknown>(props: GraphViewProps<N, E>)
       else return;
     }
     if (e.pressedButton !== null) return;
+    cancelHoverAtRest();
     if (hoverAt(e.position)) invalidate();
   };
 
   const onMouseLeave = () => {
+    cancelHoverAtRest();
     tipPlace.set(null);
     if (engine.hoverAt(null)) invalidate();
   };

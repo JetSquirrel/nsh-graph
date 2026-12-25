@@ -299,7 +299,11 @@ far more there than in a browser. The view is built around that limit:
   too small to see, and at most 300 captions are placed per frame.
 - Straight edges are traced without building shape objects; curved ones and loops are computed lazily, and
   only for edges on screen.
-- While a tick is expensive, panning and zooming pause the layout, so the view keeps up with the fingers.
+- The layout gives way to the user's hand: it ticks at most once a frame while they pan, zoom or drag a node. A
+  tick over 4 ms waits until a pan or zoom is over, and leaves frames free in between while a node is dragged.
+- With the Rust backend, frames that only move the view draw the paths traced before again.
+- Edges are drawn a few dozen to a path. One path with thousands of crossing lines takes Core Graphics seconds to
+  stroke on the CPU, which is where NSH's macOS host paints a canvas that has rested for a moment.
 - With Reduce Motion on, the layout settles in 10 ms slices and appears once it is done.
 
 Measured on QuickJS (`nsh test example`, `datasets.test.ts`), JS time per frame:
@@ -397,6 +401,7 @@ nsh test example/input.test.tsx --target windows   # input on a real host (or ma
 
 nsh run perf                    # 1500 to 10000 nodes, TypeScript or Rust (builds the crate)
 nsh test perf                   # TypeScript and Rust side by side: tick, settle, draw, layout quality
+nsh test perf/drag-host.test.ts --target macos --headless -v   # display frames while the graph is dragged
 nsh test bench                  # nsh-graph against d3-force, ForceAtlas2, AntV and WebCola (docs/comparison.md)
 cargo test                      # the Rust crate on its own
 ```
