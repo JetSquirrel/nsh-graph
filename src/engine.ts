@@ -200,6 +200,12 @@ const MAX_TICKS_PER_FRAME = 4;
  * tick a frame would leave the layout waiting on it.
  */
 const MAX_FRAME_LAYOUT_MS = 40;
+/**
+ * While the user pans, zooms or drags a node, a layout tick that costs more than this (ms) gives way to their
+ * hand: panning and zooming hold the layout, and dragging a node rests it between ticks. Half a frame at 120 Hz,
+ * so a tick and the drawing still fit in one.
+ */
+const INTERACTIVE_TICK_MS = 4;
 const VIEW_TWEEN_MS = 300;
 
 export class GraphEngine<N = unknown, E = unknown> {
@@ -290,6 +296,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   private lastLayoutMs = 0;
   /** What the last layout tick cost, in ms. */
   lastTickMs = 0;
+  /** While a node is dragged and ticks are expensive: when the last tick ended, or -1 once a frame rested since. */
+  private dragTickedAt = -1;
   /**
    * The degree from which a node is a hub (Infinity when the graph has none): at least three times the
    * typical (median) degree and a quarter of the busiest node's. Graphs whose nodes are alike, such as a
@@ -309,6 +317,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   private readonly painterStates = new WeakMap<NativeGraphPainter, PainterSyncState>();
   /** The edges with a color or width of their own, which are drawn one by one (the rest are batched). */
   customEdges: number[] = [];
+  /** `widestEdge`'s answer for the edges drawn now. */
+  private widest: { edges: DrawnEdges<E>; width: number } | null = null;
 
   /** Bumped when the data changes (nodes' own colors); slot changes have the slots' version. */
   private colorStamp = 0;
@@ -1181,7 +1191,8 @@ export class GraphEngine<N = unknown, E = unknown> {
       if (u >= 1) this.tween = null;
       else busy = true;
     }
-    const held = this.lastTickMs > 8 && now() < this.layoutHold;
+    const viewMoving = now() < this.layoutHold;
+    const held = this.lastTickMs > INTERACTIVE_TICK_MS && (viewMoving || this.restsWhileDragging());
     if (this.options.layout === "force" && this.sim.running && held) {
       busy = true;
     } else if (this.options.layout === "force" && this.sim.running && this.options.reduceMotion && this.dragging < 0) {
@@ -1193,7 +1204,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       do {
         this.sim.tick(1, false);
         ticks++;
-      } while (this.sim.running && now() - start < 10);
+      } while (this.sim.running && now() - start < (viewMoving ? INTERACTIVE_TICK_MS : 10));
       this.sim.sync();
       this.lastTickMs = (now() - start) / ticks;
       this.geometryVersion++;
@@ -1210,7 +1221,8 @@ export class GraphEngine<N = unknown, E = unknown> {
       const interval = since < 250 ? since : 0;
       this.lastStepAt = time;
       const otherMs = Math.max(this.lastDrawMs, interval - this.lastLayoutMs);
-      const budget = this.frameLayoutBudget(otherMs);
+      // One tick a frame while the user moves something: the rest of the frame is for following their hand.
+      const budget = viewMoving || this.dragging >= 0 ? 0 : this.frameLayoutBudget(otherMs);
       const t0 = now();
       let ticks = 0;
       do {
@@ -1221,6 +1233,7 @@ export class GraphEngine<N = unknown, E = unknown> {
       this.sim.sync();
       this.lastLayoutMs = now() - t0;
       this.lastTickMs = this.lastLayoutMs / ticks;
+      if (this.dragging >= 0) this.dragTickedAt = now();
       this.geometryVersion++;
       this.dirty = true;
       busy = busy || this.sim.running;
@@ -1239,6 +1252,16 @@ export class GraphEngine<N = unknown, E = unknown> {
       else busy = true;
     }
     return busy;
+  }
+
+  /**
+   * Whether this frame of a node's drag goes without a tick: at least one does after each tick, and more after a
+   * tick that took longer than a frame, so the node keeps up with the pointer while its neighbors follow.
+   */
+  private restsWhileDragging(): boolean {
+    if (this.dragging < 0 || this.dragTickedAt < 0) return false;
+    if (now() - this.dragTickedAt >= this.lastTickMs) this.dragTickedAt = -1; // rested enough after this frame
+    return true;
   }
 
   /** How long this frame's layout may tick: the base budget, or about as long as the rest of a frame takes when that is more. */
@@ -1463,8 +1486,8 @@ export class GraphEngine<N = unknown, E = unknown> {
   }
 
   /**
-   * The user is panning or zooming: when layout ticks are expensive (big graphs on QuickJS), hold them for
-   * `ms`, so frames only redraw and the view follows the fingers.
+   * The user is panning or zooming: hold expensive layout ticks (`INTERACTIVE_TICK_MS`) for `ms`, and run cheap
+   * ones once a frame, so the view follows the fingers.
    */
   holdLayout(ms = 150) {
     this.layoutHold = now() + ms;
@@ -1550,7 +1573,20 @@ export class GraphEngine<N = unknown, E = unknown> {
     }
     let best = -1;
     let bestD = Infinity;
+    // Most edges are straight and far away: a look at their ends' box, as wide as the widest edge needs, skips them
+    // without a call each (this runs on every move of the pointer).
+    const { source, target, bend } = this.drawnEdges;
+    const reach = Math.max(3, this.widestEdge() / 2) / this.k + s;
+    const x0 = p.x - reach;
+    const x1 = p.x + reach;
+    const y0 = p.y - reach;
+    const y1 = p.y + reach;
     for (let i = 0; i < this.drawnEdges.length; i++) {
+      if (bend[i] === 0 && source[i] !== target[i]) {
+        const a = this.nodes[source[i]];
+        const b = this.nodes[target[i]];
+        if ((a.x < x0 && b.x < x0) || (a.x > x1 && b.x > x1) || (a.y < y0 && b.y < y0) || (a.y > y1 && b.y > y1)) continue;
+      }
       const tolerance = Math.max(3, strokeWidth(this.drawnEdges.look(i).width) / 2) / this.k + s;
       if (!this.edgeMayTouch(i, p.x - tolerance, p.y - tolerance, p.x + tolerance, p.y + tolerance)) continue;
       const d = edgeDistance(p, this.edgeShape(i));
@@ -1560,6 +1596,16 @@ export class GraphEngine<N = unknown, E = unknown> {
       }
     }
     return best >= 0 ? { kind: "edge", index: best } : null;
+  }
+
+  /** The width of the widest drawn edge. Only edges with a look of their own differ from the default. */
+  private widestEdge(): number {
+    if (this.widest?.edges !== this.drawnEdges) {
+      let width = strokeWidth(undefined);
+      for (const i of this.customEdges) width = Math.max(width, strokeWidth(this.drawnEdges.look(i).width));
+      this.widest = { edges: this.drawnEdges, width };
+    }
+    return this.widest.width;
   }
 
   // -------------------------------------------------------------------------------------------
@@ -1888,6 +1934,7 @@ export class GraphEngine<N = unknown, E = unknown> {
     if (!n) return;
     if (this.dragging >= 0) this.dragEnd();
     this.dragging = index;
+    this.dragTickedAt = -1;
     this.dragWasPinned = n.fx !== null || n.fy !== null;
     this.dragIndices.clear();
     this.dragIndices.add(index);
